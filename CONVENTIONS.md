@@ -68,6 +68,8 @@ filesystem tree, not a single repo). This doc describes how it's
 ├── seq/<assay>/<project>/  # GIT REPO per active project
 │                           # assay ∈ cnr cnt chip csrna pro atac rna endseq lrrna methylome multiome scrna
 │                           # (endseq / lrrna / methylome re-analyse released tables: no numbered pipeline steps — see §setup)
+│                           # CUT&RUN whose every library is crosslinked: folder XCnR_<...>, file names XCnR / X10CnR
+│                           # (mixed native + crosslinked keeps CnR_; rule approved by Steven 2026-11-07)
 │   ├── README.md           # follows template (§4)
 │   ├── peakcall_groups.tsv # tracked: ip/control/name/type pairing
 │   ├── samples.tsv         # tracked: sample sheet (§4)
