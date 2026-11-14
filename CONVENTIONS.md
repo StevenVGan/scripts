@@ -764,6 +764,7 @@ The envs the shared pipelines and tools depend on are tracked in
 | `rna` | bulk RNA-seq (STAR, subread, trim-galore) — `seq/rna/` | export |
 | `sc` | scanpy / SnapATAC2 single-cell (§12); also the `experiments/` qPCR parse/QC/stats/figure steps (primer validation there runs in `primer`) | spec |
 | `meth` | snmC methylome (`seq/methylome/`) | spec |
+| `emseq` | EM-seq / WGBS upstream: fastp, bwa-meth, MethylDackel, samtools (`seq/methylome/` EM-seq projects; project-local steps until promotion) | spec |
 | `primer` | `reagents/` toolkit + primer design | export |
 | `pwm2`, `pwm2-pb` | PWM motif analysis | export |
 | `vienna` | ViennaRNA folding | export (`--no-builds`) |

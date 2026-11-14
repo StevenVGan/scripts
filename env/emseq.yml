@@ -1,0 +1,35 @@
+name: emseq
+# EM-seq / WGBS upstream: FASTQ -> trimmed reads -> bwa-meth BAM -> MethylDackel calls -> ALLC / bigWig.
+# SPEC file (hand-written; never `conda env export` over it). Exact builds live in lock/emseq.<date>.yml.
+# Built on linux01 (glibc 2.23) WITHOUT CONDA_OVERRIDE_GLIBC: every compiled package below resolves with
+# __glibc>=2.17, and the same stack ran here on 2026-09-18. After any rebuild, run the fresh-process checks
+# in scripts/env/README.md (MethylDackel, bwa, fastp, samtools, python imports).
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+
+  # trim + QC
+  - fastp=1.3.7               # NEB's trimmer; JSON for MultiQC; forced poly-G (IGM @LH headers miss NEB's regex)
+  - fastqc                    # pilot inspection of raw reads (first-20-bp composition = UMI check)
+  - seqtk                     # seeded random subsampling for the library check
+  - multiqc                   # bioconda build only (the PyPI one pulls a pyarrow wheel that breaks on glibc 2.23)
+  - preseq                    # library complexity -> depth budget
+
+  # align + duplicates
+  - bwameth=0.2.10            # aligner (classic bwa underneath; bwa-mem2 comes along unused, its index needs ~150 GB RAM)
+  - mark-nonconverted-reads   # NEB's per-read non-conversion counter (count only)
+  - samtools>=1.21            # fixmate / sort / markdup / stats
+  - htslib                    # bgzip / tabix for ALLC
+  - pigz
+
+  # methylation calls
+  - methyldackel=0.6.1        # mbias + extract (--mergeContext, --nOT/--nOB end trim)
+
+  # python for ALLC / bigWig / QC aggregation
+  - pysam
+  - pybigwig
+  - numpy
+  - pandas
+  - pyyaml

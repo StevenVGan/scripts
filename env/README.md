@@ -3,8 +3,8 @@
 This directory tracks the conda environments the workspace depends on, so old
 projects stay reproducible after upgrades. `bio` is the workhorse for the bulk
 pipelines (cutrun, csRNA, proseq, atac) and the shared tools; `sc`, `meth`,
-`rna`, `primer`, `pwm2` / `pwm2-pb`, `vienna`, `globus` and `contam` serve single-cell, methylome,
-RNA-seq, primer-design, PWM, RNA-folding, IGM-download (globus-cli) and contamination-screen (Kraken2) work respectively. Analysis-local
+`emseq`, `rna`, `primer`, `pwm2` / `pwm2-pb`, `vienna`, `globus` and `contam` serve single-cell, methylome,
+EM-seq / WGBS upstream, RNA-seq, primer-design, PWM, RNA-folding, IGM-download (globus-cli) and contamination-screen (Kraken2) work respectively. Analysis-local
 envs that exist on linux01 without a yml here (`mdpdf`, `erenh_ml`, `ml`,
 `idr`, `footprint`) are listed in CONVENTIONS §8; `idrlab` is tracked in
 `IDR_analysis/env/`.
@@ -16,7 +16,7 @@ The marker is pinning: an export pins every dependency `name=version=build` and
 usually ends with a `prefix:` line; a spec pins almost nothing. (Don't rely on
 `prefix:` alone — `pwm2.yml` is an export that had its `prefix:` line stripped.)
 
-- **Spec** — `sc.yml`, `meth.yml`. Hand-written, grouped, commented, loosely
+- **Spec** — `sc.yml`, `meth.yml`, `emseq.yml`. Hand-written, grouped, commented, loosely
   pinned (usually only `python=`). Records *intent* and must stay solvable on a
   fresh box. **Hand-edit these; never `conda env export` over them.** Add the
   package plus a one-line comment saying what needs it. `meth.yml`, for example,
@@ -40,7 +40,7 @@ usually ends with a `prefix:` line; a spec pins almost nothing. (Don't rely on
 
 > **Note:** `bio.yml` no longer solves on linux01 — see the caveat under "pip
 > installs on this box" below, and use the `--explicit` cache route instead.
-> Specs (`sc.yml`, `meth.yml`) do still solve here.
+> Specs (`sc.yml`, `meth.yml`, `emseq.yml`) do still solve here (`emseq` with no glibc override, 2026-11-13).
 
 Current env (matches what's live now):
 ```
@@ -61,7 +61,7 @@ conda env create -n bio_old -f lock/bio.2026-04-28.yml
   ```
   conda env export -n bio > scripts/env/bio.yml
   ```
-- **A spec** (`sc`, `meth`) — hand-edit it instead, adding the package under the
+- **A spec** (`sc`, `meth`, `emseq`) — hand-edit it instead, adding the package under the
   right comment group. `check_env_drift.sh` flags the env once its `conda-meta`
   is newer than the yml, and editing the file is what clears the flag; committing
   a lock alone will not.
