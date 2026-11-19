@@ -50,9 +50,9 @@ dependencies:
   - bx-python=0.14.0=py313h7fbb527_1
   - bzip2=1.0.8=hda65f42_10
   - c-ares=1.34.8=h280c20c_1
-  - ca-certificates=2026.7.22=hbd8a1cb_0
+  - ca-certificates=2026.10.23=hbd8a1cb_0
   - cairo=1.18.4=he90730b_1
-  - certifi=2026.7.22=pyhd8ed1ab_0
+  - certifi=2026.10.23=pyhd8ed1ab_3
   - cffi=1.17.1=py313hfab6e84_0
   - charset-normalizer=3.4.9=pyhd8ed1ab_0
   - click=8.4.2=pyhc90fa1f_0
@@ -200,7 +200,7 @@ dependencies:
   - oniguruma=6.9.10=h280c20c_1
   - openjdk=25.0.2=ha668962_0
   - openjpeg=2.5.4=h55fea9a_0
-  - openssl=3.6.3=h35e630c_1
+  - openssl=3.6.5=h781a0a9_0
   - packaging=26.3=pyhc364b38_0
   - pandas=3.0.5=py313hbfd7664_1
   - pango=1.58.2=hda50119_0
@@ -317,6 +317,7 @@ dependencies:
   - typing-inspection=0.4.3=pyhcf101f3_0
   - typing_extensions=4.16.0=pyhcf101f3_0
   - tzdata=2026c=h151e31d_0
+  - umicollapse=1.1.0=hdfd78af_2
   - urllib3=2.7.0=pyhd8ed1ab_0
   - userpath=1.9.2=pyhd8ed1ab_0
   - uv=0.12.3=h2112641_0
