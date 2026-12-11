@@ -51,6 +51,32 @@ check_cmd bowtie2
 check_cmd samtools
 check_cmd bamCoverage
 
+# ---- bigWig scaling with --ignoreDuplicates (2026-12-10) ----
+# deepTools 3.5.6 getScaleFactor.fraction_kept() returns 1.0 without counting anything when --ignoreDuplicates is
+# the ONLY read filter (its early exit checks MAPQ, SAM flags and fragment length, not duplicates), so the RPGC/CPM
+# scale factor is computed from ALL mapped reads while the track is drawn from deduplicated reads: every bigWig came
+# out at true 1x coverage x (1 - duplicate fraction) (at 62-87 % duplication: genome-wide means 0.14-0.40). --samFlagExclude 4
+# (unmapped; they are never drawn, so coverage is unchanged) forces deepTools to estimate the kept fraction, which
+# does count the duplicates; --exactScaling counts every read instead of a sample (~+3 min per BAM).
+BAMCOV_DUP_SCALING_FIX=( --samFlagExclude 4 --exactScaling )
+
+# Genome-wide mean of a 1x-normalised track (sum of coverage / effective genome size). WARN outside 0.8-1.25:
+# a mean far from 1 means the normalisation did not see the same reads the track was drawn from.
+check_bw_scale() {
+  local bw="$1"
+  [[ "${NORMALIZE:-}" == "RPGC" ]] || return 0
+  python3 - "$bw" "$GENOMESIZE" <<'PY' || true
+import sys
+try:
+    import pyBigWig
+except ImportError:
+    print("[WARN] check_bw_scale: pyBigWig not importable; skipped"); sys.exit(0)
+bw = pyBigWig.open(sys.argv[1]); m = bw.header()["sumData"] / float(sys.argv[2])
+tag = "OK" if 0.8 <= m <= 1.25 else "WARN"
+print(f"[{tag}] bigWig genome-wide mean {m:.3f} (expect ~1 for RPGC): {sys.argv[1]}")
+PY
+}
+
 echo "=== STEP 2: Bowtie2 -> sorted BAM + bigWig + basic BAM QC ==="
 echo "[INFO] GENOME_INDEX: $GENOME_INDEX"
 echo "[INFO] TRIM_DIR:     $TRIM_DIR"
@@ -97,9 +123,10 @@ if [[ "${SE:-0}" -eq 1 ]]; then
 
     if [[ ! -f "$bw_file" ]]; then
       bam_cov_args=(-b "$sorted_bam" -o "$bw_file" -p "$BAMCOV_CPU" -bs "$BINSIZE" --effectiveGenomeSize "$GENOMESIZE" --normalizeUsing "$NORMALIZE" --ignoreForNormalization "$IGNORE_CHR")
-      [[ "${BAMCOV_IGNOREDUP:-1}" -eq 1 ]] && bam_cov_args+=( --ignoreDuplicates )
+      [[ "${BAMCOV_IGNOREDUP:-1}" -eq 1 ]] && bam_cov_args+=( --ignoreDuplicates "${BAMCOV_DUP_SCALING_FIX[@]}" )
       [[ -f "${BLACKLIST:-}" ]] && bam_cov_args+=( --blackListFileName "$BLACKLIST" )
       bamCoverage "${bam_cov_args[@]}"
+      check_bw_scale "$bw_file"
     fi
   done
   [[ "$DELETE_TRIMMED_AFTER_ALIGN" -eq 1 ]] && rm -f "${TRIM_DIR}"/*_trimmed.fq.gz || true
@@ -139,9 +166,10 @@ else
 
     if [[ ! -f "$bw_file" ]]; then
       bam_cov_args=(-b "$sorted_bam" -o "$bw_file" -p "$BAMCOV_CPU" -bs "$BINSIZE" --effectiveGenomeSize "$GENOMESIZE" --normalizeUsing "$NORMALIZE" --ignoreForNormalization "$IGNORE_CHR")
-      [[ "${BAMCOV_IGNOREDUP:-1}" -eq 1 ]] && bam_cov_args+=( --ignoreDuplicates )
+      [[ "${BAMCOV_IGNOREDUP:-1}" -eq 1 ]] && bam_cov_args+=( --ignoreDuplicates "${BAMCOV_DUP_SCALING_FIX[@]}" )
       [[ -f "$BLACKLIST" ]] && bam_cov_args+=( --blackListFileName "$BLACKLIST" )
       bamCoverage "${bam_cov_args[@]}"
+      check_bw_scale "$bw_file"
     fi
   done
 

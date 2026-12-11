@@ -151,6 +151,8 @@ DELETE_TRIMMED_AFTER_ALIGN=1   # delete *_val_*.fq.gz after alignment
 # hardest in the lowest-complexity samples). These three knobs set the cap per tool.
 # DEFAULTS REPRODUCE THE HISTORICAL BEHAVIOUR (cap = 1) — existing projects are unchanged.
 #   BAMCOV_IGNOREDUP : 1 = pass --ignoreDuplicates to bamCoverage (cap 1); 0 = keep all
+#                      (with 1, 2_bowtie2 also passes --samFlagExclude 4 --exactScaling so the RPGC scale
+#                      factor counts the removed duplicates — deepTools 3.5.6 does not otherwise; fixed 2026-12-10)
 #   HOMER_TBP        : makeTagDirectory max tags per bp; EMPTY = no cap (HOMER's own default)
 #   MACS3_KEEPDUP    : MACS3 --keep-dup value: "1", "3", ..., "all", or "auto"
 # If BAM_DIR already points at a PRE-CAPPED BAM set, set all three to their no-cap values
