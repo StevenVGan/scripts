@@ -37,6 +37,8 @@ filesystem tree, not a single repo). This doc describes how it's
 | Compare fragment lengths, or tracks built from fragments, across sequencing batches | Re-trim and re-align every batch with one recipe first (the current `cnr` defaults), beside the originals (`script_r2/` and `*_r2/` outputs; old BAMs stay until sign-off), and read each library's `bamqc/frag_hole_check_mqc.tsv`. The `cnr` recipe changed on 2026-10-20 (pairing flags) and 2026-11-01 (trim stringency 5 → 1), and both changes show in fragment lengths. Peaks and motifs within one batch need no re-run unless the analysis reads fragment lengths. |
 | Make a change to a pipeline (`scripts/pipeline/<assay>/`) | Edit the source here. Per-project copies are stale by design until they're refreshed. |
 | Find what's uncommitted across all repos | `scripts/setup/gitall.sh` — read-only, one line per repo up to two levels below `~/work`: clean/DIRTY + ahead/behind vs upstream. Its `find -maxdepth 3` does not reach `seq/<assay>/<project>/` repos yet; those still need their own `git status`. |
+| Check a node's health (envs, refs, Drive/GitHub access, raw-data coverage, free space, group-writable files) | `scripts/setup/node_check.sh` — read-only; `--quick` skips network calls and slow scans; exit 1 on any FAIL, 3 when the worst is a WARN, 0 when all OK. |
+| Move a project's data to the other node | `scripts/setup/handback.sh <project> --to <host>` (dry run), then `--execute`: manifest + md5, `rsync --checksum`, `md5sum -c` on the receiver, then the sender gets a `.mirror` marker (treat that copy as read-only) and the receiver's copy is the active one. Git carries code; the script carries untracked data and refuses unpushed or uncommitted work, nested repos and unsafe path names. `--refs` reports `ref/` differences without copying. |
 
 ---
 
@@ -46,7 +48,8 @@ filesystem tree, not a single repo). This doc describes how it's
 ~/work/
 ├── scripts/                # GIT REPO (source-of-truth pipelines + tools)
 │   ├── env/                # conda env tracking: bio rna sc meth primer pwm2 pwm2-pb vienna globus contam (+ lock/<env>.<date>.yml) — §8
-│   ├── setup/              # new_project.sh scaffolder, gitall.sh, check_env_drift.sh, clone_all.sh, sync_brain.sh, bootstrap.md
+│   ├── setup/              # new_project.sh scaffolder, gitall.sh, check_env_drift.sh, clone_all.sh, sync_brain.sh, bootstrap.md,
+│   │                       # node_check.sh, handback.sh, mirror_from_drive.sh, push_run_to_drive.sh
 │   ├── CONVENTIONS.md      # this file
 │   ├── pipeline/
 │   │   ├── cnr/            # standard CUT&RUN: 0_config.sh + numbered steps
@@ -228,6 +231,11 @@ script/[1-9]*.sh
 script/[1-9]*.py
 script/README.md
 script/.lintr
+
+# Node handback (setup/handback.sh): manifests, bundle and the mirror marker stay out of git
+HANDBACK.*
+.mirror
+.rsync-partial/
 
 # Editor / OS / Python — ONE PER LINE
 .DS_Store

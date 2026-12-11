@@ -105,6 +105,11 @@ script/[1-9]*.py
 script/README.md
 script/.lintr
 
+# Node handback (setup/handback.sh): manifests, bundle and the mirror marker stay out of git
+HANDBACK.*
+.mirror
+.rsync-partial/
+
 # Editor / OS / Python — ONE PER LINE
 .DS_Store
 *.swp

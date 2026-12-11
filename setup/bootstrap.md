@@ -32,10 +32,25 @@ Fresh solve, NOT conda-pack. On a newer-glibc box you should NOT need
 `CONDA_OVERRIDE_GLIBC`. If a full-pin solve fails, retry with `--no-builds`, then
 re-freeze. Watch `ucsc-liftover` / `bismark` (historic zlib pin conflicts).
 
+On a box where your files belong to a group shared with other accounts, run
+`chmod -R g-w $HOME/miniforge3` after every env create, install or update: conda keeps
+each package's file modes and ignores your umask, so group members could otherwise
+overwrite programs in your envs. `setup/node_check.sh` reports any that remain.
+
 ## 3b. IGM deliveries via Globus (optional, if this node will pull sequencing runs)
 `mamba env create -f $HOME/work/scripts/env/globus.yml`, then the one-time steps in
 `pipeline/tools/prep/README.md` → "IGM via Globus" (login, Globus Connect Personal under `$HOME`,
 endpoint registration, `start_gcp.sh`). Each node is its own endpoint; nothing is shared between nodes.
+`download_igm_fastq_globus.sh` starts the endpoint itself, so it need not run between deliveries.
+
+## 3c. Raw-data mirror from Drive (optional, backup node)
+Needs an rclone remote `gdrive_ro:` (`drive.readonly` scope), the `_gdrive_backup` registry cloned to
+`~/work/_gdrive_backup`, and an existing `~/work/raw_seq/` (mode 700; may be a symlink to a bigger local
+disk). `setup/mirror_from_drive.sh` copies every run of `gdrive_ro:raw_seq` (newest first) into it and
+verifies each file against the registry md5; it stops while the disk has under 1000 GB free
+(`MIN_FREE_GB`). A run downloaded here from IGM gets its off-site copy with
+`setup/push_run_to_drive.sh <RUN_ID>` (remote `gdrive_up:`, `drive.file` scope). Override the remotes with
+`REMOTE=<name>:<path>`; each script's header lists its other overrides.
 
 ## 4. Drop in the carry-bundle (durable Claude brain + config)
 ```bash
@@ -52,6 +67,7 @@ Consider writing 1–2 explicit `user`-type memories (there are none yet).
 gh auth status                                   # logged in to StevenVGan over https
 git -C $HOME/work/scripts ls-remote origin >/dev/null && echo "git auth OK"
 $HOME/work/scripts/setup/new_project.sh --help   # scaffolder present
+$HOME/work/scripts/setup/node_check.sh           # envs, refs, gh, rclone, free space, group-writable files
 # ref-free smoke test: peak_ops.sh on two BEDs with --genome-sizes supplied
 ```
 
