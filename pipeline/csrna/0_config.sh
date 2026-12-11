@@ -51,6 +51,9 @@ CONDA_BIO_ENV="${CONDA_BIO_ENV:-${HOME}/miniforge3/envs/bio}"
 if [[ -n "${CONDA_BIO_ENV}" && -d "${CONDA_BIO_ENV}/bin" ]]; then
   export PATH="${CONDA_BIO_ENV}/bin:${PATH}"
 fi
+# preseq lives in its own env on glibc-2.23 nodes (genome1); APPEND so it never shadows bio's tools.
+PRESEQ_ENV="${PRESEQ_ENV:-${HOME}/miniforge3/envs/preseq}"
+[[ -d "${PRESEQ_ENV}/bin" ]] && export PATH="${PATH}:${PRESEQ_ENV}/bin"
 
 # ---- Directories ----
 RAW_DIR="${BASE}/data"              # 1_trim_qc input
@@ -77,6 +80,18 @@ TMPDIR="${PIPELINE_TMPDIR:-${BASE}/scratch/tmp}"; export TMPDIR
 # Affects: link_fastq (R2 optional), 1_trim_qc, 2_bowtie2, MACS3 format
 SE="${SE:-0}"
 [[ "$SE" -eq 1 ]] && MACS3_FORMAT="${MACS3_FORMAT:-BAM}" || MACS3_FORMAT="${MACS3_FORMAT:-BAMPE}"
+
+# ---- Read-1 orientation (strand tracks) ----
+# sense = R1 reads the RNA 5′→3′ (NEB E3420 / legacy NEB small-RNA csRNA; measured 2026-12-11 on SG462:
+# 45S rRNA k-mers 52,018 sense vs 8). antisense = dUTP-style. Step 2 maps it to deepTools' dUTP-based
+# --filterRNAstrand labels and checks it against the data (strand gate; STRAND_GATE=0 bypasses).
+READ1_STRAND="${READ1_STRAND:-sense}"
+case "$READ1_STRAND" in
+  sense|antisense) ;;
+  *) echo "ERROR: READ1_STRAND='${READ1_STRAND}' (expected sense | antisense)" >&2; return 1 2>/dev/null || exit 1 ;;
+esac
+STRAND_GATE="${STRAND_GATE:-1}"
+MIN_MAPQ="${MIN_MAPQ:-10}"   # strand gate read filter
 
 # ---- Step toggles (used by run_all.sh) ----
 # Preset via environment before ./run_all.sh overrides these defaults, e.g. RUN_TRIM=0 RUN_BOWTIE2=0 ./run_all.sh
@@ -107,7 +122,7 @@ TRIM_GALORE_EXTRA="${TRIM_GALORE_EXTRA:-}"
 # auto-detected). Default = Illumina Small RNA 5′ adaptor read-through (legacy NEB E7300/E7560 kits).
 # NEB E3420 libraries carry the TruSeq Read-2 adapter instead: set AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT
 # in the project's 0_config.sh (csRNA_260915: mapping collapses like a dimer failure otherwise).
-SMALL_RNA_5P_ADAPTER="${SMALL_RNA_5P_ADAPTER:-GATCGTCGGACTGTAGAACTCTGAAC}"
+SMALL_RNA_5P_ADAPTER="${SMALL_RNA_5P_ADAPTER-GATCGTCGGACTGTAGAACTCTGAAC}"   # ${-}: an empty value disables --adapter2
 
 # ---- Alignment (2_bowtie2) ----
 BT2_CPU=12
@@ -148,6 +163,12 @@ NORMALIZE="RPGC"               # 1× depth scaling; requires --effectiveGenomeSi
 IGNORE_CHR="chrM"
 # HOMER csRNA guidance: do not routinely deduplicate csRNA (dynamic range like RNA-seq). 0 = do not pass --ignoreDuplicates to bamCoverage.
 BAMCOV_IGNORE_DUP="${BAMCOV_IGNORE_DUP:-0}"
+# deepTools --ignoreDuplicates + RPGC reproduces the CnR (1 − dup) scaling bug (deepTools 3.5.6
+# fraction_kept early exit) and collapses TSS stacks; refuse it.
+if [[ "$BAMCOV_IGNORE_DUP" -ne 0 ]]; then
+  echo "ERROR: BAMCOV_IGNORE_DUP=1 is not supported for csRNA (biological TSS stacks; deepTools RPGC mis-scales it)." >&2
+  return 1 2>/dev/null || exit 1
+fi
 
 # ---- Space saving (2_bowtie2) ----
 DELETE_TRIMMED_AFTER_ALIGN=1   # delete *_val_*.fq.gz after alignment
@@ -198,6 +219,17 @@ check_cmd_string() {
     exit 1
   fi
 }
+
+# ---- Parameter sidecars (rebuild cached outputs when their inputs or settings change) ----
+params_sig() { printf '%s\n' "$@" | sha1sum | cut -c1-12; }
+params_current() {
+  local sc="$1" sig="$2"; shift 2
+  [[ -s "$sc" ]] || return 1
+  [[ "$(head -n1 "$sc")" == "$sig" ]] || return 1
+  local d; for d in "$@"; do [[ -e "$d" && "$d" -nt "$sc" ]] && return 1; done
+  return 0
+}
+params_write() { local sc="$1" sig="$2"; shift 2; { echo "$sig"; printf '%s\n' "$@"; } > "$sc"; }
 
 log_start() {
   local step="$1"

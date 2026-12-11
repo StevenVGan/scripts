@@ -3,43 +3,26 @@ set -euo pipefail
 shopt -s nullglob
 
 ###############################################################################
-# 2_bowtie2.sh
+# 2_bowtie2.sh — csRNA alignment, strand gate, tracks
 #
-# Purpose
-#   Step 2 of the pipeline: alignment and BAM/track generation.
-#   Performs Bowtie2 alignment, produces sorted+indexed BAMs, generates bigWig
-#   tracks, and writes basic BAM QC stats (idxstats, samtools stats).
+# Passes
+#   1. Alignment (FASTQ-driven): bowtie2 ${BT2_PRESET} → sorted BAM, idxstats/stats, and the STRAND GATE
+#      (R1 orientation measured on the 45S rDNA or GAPDH/ACTB/MALAT1/EEF1A1; stops on a READ1_STRAND
+#      mismatch). Existing BAMs are not re-aligned; with no trimmed FASTQs but existing BAMs the pass is
+#      skipped, so tracks can be rebuilt from BAMs alone (e.g. to replace pre-2026-12-11 strand tracks).
+#   2. Tracks from the BAMs: ${sample}.bw (RPGC) and ${sample}_fwd.bw (RNA on +) / _rev.bw (RNA on −),
+#      strand tracks on the unstranded scale factor (_fwd + _rev = unstranded). PE tracks use proper pairs
+#      only. A parameter sidecar (${sample}.tracks.params) rebuilds the trio when the BAM or a setting changes.
 #
-# Inputs
-#   - Trimmed paired FASTQs in ${TRIM_DIR}:
-#       *_R1_val_1.fq.gz and *_R2_val_2.fq.gz
-#   - Bowtie2 genome index: ${GENOME_INDEX} (configured in 0_config.sh)
+# Strand mapping (from READ1_STRAND, default sense for E3420 / NEB small-RNA csRNA)
+#   deepTools --filterRNAstrand assumes dUTP libraries (R1 antisense): "forward" keeps fragments whose R1 is
+#   on − (RNA on +). READ1_STRAND=sense → _fwd.bw uses "reverse". Before 2026-12-11 csRNA used "forward" for
+#   _fwd.bw, so every csRNA _fwd/_rev pair made before then is swapped (review 2026-12-11; TSS calls and
+#   tag directories were not affected).
 #
 # Outputs
-#   - Sorted BAM + index:
-#       ${BAM_DIR}/*_sorted.bam and ${BAM_DIR}/*_sorted.bam.bai
-#   - Bowtie2 logs:
-#       ${BAM_DIR}/*_bowtie2.log
-#   - Per-contig mapping stats:
-#       ${BAMQC_DIR}/*.idxstats.txt
-#   - samtools stats (for MultiQC):
-#       ${BAMQC_DIR}/*.stats
-#   - bigWig tracks (see STRAND_BIGWIG / COMBINED_BIGWIG in 0_config.sh):
-#       ${TRACK_DIR}/${sample}.bw (optional unstranded)
-#       ${TRACK_DIR}/${sample}_fwd.bw and _rev.bw (strand-separated when STRAND_BIGWIG=1)
-#
-# Behavior
-#   - Streams Bowtie2 output directly into samtools sort (does not write SAM).
-#   - Skips alignment if *_sorted.bam + .bai already exist.
-#   - Skips bamCoverage if the .bw already exists.
-#   - Optional: deletes trimmed FASTQs after alignment (space-saving), controlled by
-#       DELETE_TRIMMED_AFTER_ALIGN in 0_config.sh.
-#
-# Logging
-#   - Writes a timestamped log to ${LOG_DIR}/2_bowtie2_*.log
-#
-# Requirements
-#   - bowtie2, samtools, bamCoverage on PATH.
+#   - ${BAM_DIR}/*_sorted.bam + .bai, *_bowtie2.log; ${BAMQC_DIR}/*.idxstats.txt, *.stats, *.strand_check.tsv
+#   - ${TRACK_DIR}/${sample}{,_fwd,_rev}.bw, ${sample}.scale_factor, ${sample}.tracks.params
 ###############################################################################
 
 
@@ -52,48 +35,129 @@ check_cmd bowtie2
 check_cmd samtools
 check_cmd bamCoverage
 
-echo "=== STEP 2: Bowtie2 -> sorted BAM + bigWig + basic BAM QC ==="
-echo "[INFO] GENOME_INDEX: $GENOME_INDEX"
-echo "[INFO] TRIM_DIR:     $TRIM_DIR"
-echo "[INFO] BAM_DIR:      $BAM_DIR"
-echo "[INFO] TRACK_DIR:   $TRACK_DIR"
-echo "[INFO] Mode:        $([ "${SE:-0}" -eq 1 ] && echo "single-end" || echo "paired-end")"
-echo "[INFO] BT2_PRESET:  ${BT2_PRESET:---very-sensitive-local}"
-echo "[INFO] BT2_EXTRA:   ${BT2_EXTRA:-}"
-echo "[INFO] STRAND_BIGWIG=${STRAND_BIGWIG:-0} COMBINED_BIGWIG=${COMBINED_BIGWIG:-1}"
+echo "=== STEP 2: Bowtie2 -> sorted BAM + strand gate + tracks ==="
+echo "[INFO] GENOME_INDEX:     $GENOME_INDEX"
+echo "[INFO] TRIM_DIR:         $TRIM_DIR"
+echo "[INFO] BAM_DIR:          $BAM_DIR"
+echo "[INFO] TRACK_DIR:        $TRACK_DIR"
+echo "[INFO] Mode:             $([ "${SE:-0}" -eq 1 ] && echo "single-end" || echo "paired-end")"
+echo "[INFO] READ1_STRAND:     $READ1_STRAND   (STRAND_GATE=${STRAND_GATE})"
+echo "[INFO] BT2_PRESET:       ${BT2_PRESET:---very-sensitive-local}   BT2_EXTRA: ${BT2_EXTRA:-}"
+echo "[INFO] STRAND_BIGWIG:    ${STRAND_BIGWIG:-0}  COMBINED_BIGWIG: ${COMBINED_BIGWIG:-1}"
 
-# Scale factor of the UNSTRANDED (all-reads) track, from deepTools' own calculation (bamCoverage --verbose
-# prints "Final scaling factor"). Both strand files reuse it: with --normalizeUsing, deepTools computes the
-# factor on each strand's OWN filtered reads, which puts + and − on different scales (csRNA 260915: − file ~2×
-# the + file, because structural RNA puts ~2/3 of reads on one strand). Cached in <sample>.scale_factor, reused
-# only while newer than the BAM and the combined track is not being rebuilt. Reads `common` from the caller (bash dynamic scope). Prints the factor on stdout.
+# deepTools strand labels for _fwd (RNA on +) / _rev (RNA on −); see header.
+if [[ "$READ1_STRAND" == "sense" ]]; then
+  DT_STRAND_FWD="reverse"; DT_STRAND_REV="forward"
+else
+  DT_STRAND_FWD="forward"; DT_STRAND_REV="reverse"
+fi
+BAMCOV_VERSION="$(bamCoverage --version 2>&1 | head -n1)"
+
+# sig_args ARG... -> the arguments with every existing file replaced by "basename:md5" (so a moved project or
+# reference does not invalidate caches, but an edited blacklist does). Never pass BAMs here (too big to hash).
+sig_args() {
+  local a; for a in "$@"; do
+    if [[ -f "$a" ]]; then printf '%s:%s\n' "${a##*/}" "$(md5sum < "$a" | cut -c1-12)"; else printf '%s\n' "$a"; fi
+  done
+}
+
+###############################################################################
+# Strand gate
+###############################################################################
+
+# Built-in probes (hg38). 45S rDNA: chrUn_GL000220v1 and chr22_KI270733v1_random both carry the 45S unit on +.
+# rDNA reads multimap between the two copies (MAPQ 0-1 with end-to-end alignment), but placement does not change
+# the strand, so this probe counts primary alignments at any MAPQ (2026-12-11: R1 on + was 99.98 % (HEK E3420,
+# 199,411 R1) and 99.99 % (2015 SE)). Fallback: GAPDH/ACTB/MALAT1/EEF1A1 at MAPQ >= MIN_MAPQ (noisier, ~0.92-0.94
+# sense because of antisense transcription at these genes).
+STRAND_GATE_RDNA=( chrUn_GL000220v1 chr22_KI270733v1_random )   # 45S on +
+STRAND_GATE_GENES=( "chr12:6534512-6538374 +" "chr7:5527148-5530601 -" "chr11:65497688-65506516 +" "chr6:73515750-73523797 -" )  # GAPDH ACTB MALAT1 EEF1A1
+STRAND_GATE_MIN_READS="${STRAND_GATE_MIN_READS:-100}"
+
+# r1_counts BAM MAPQ REGION... -> "<R1 on +> <R1 on −>" (primary, mapped; R1 only for PE)
+r1_counts() {
+  local bam="$1" q="$2"; shift 2
+  local r1=() plus minus
+  [[ "${SE:-0}" -eq 1 ]] || r1=( -f 64 )
+  plus=$(samtools view -c -q "$q" ${r1[@]+"${r1[@]}"} -F 0x914 "$bam" "$@")
+  if [[ "${SE:-0}" -eq 1 ]]; then
+    minus=$(samtools view -c -q "$q" -f 16 -F 0x904 "$bam" "$@")
+  else
+    minus=$(samtools view -c -q "$q" -f 80 -F 0x904 "$bam" "$@")
+  fi
+  echo "$plus $minus"
+}
+
+strand_gate() {
+  local sample="$1" bam="$2" out="${BAMQC_DIR}/${1}.strand_check.tsv"
+  local probe="" sense=0 anti=0 p m line reg str
+  local hdr rdna=() c
+  hdr=$(samtools view -H "$bam")
+  for c in "${STRAND_GATE_RDNA[@]}"; do
+    if grep -q -F $'@SQ\tSN:'"${c}"$'\t' <<< "$hdr"; then rdna+=( "$c" ); fi
+  done
+  if (( ${#rdna[@]} > 0 )); then
+    read -r p m < <(r1_counts "$bam" 0 "${rdna[@]}")
+    sense=$p; anti=$m; probe="45S_rDNA"
+  fi
+  if (( sense + anti < STRAND_GATE_MIN_READS )) && [[ "$GENOME" == "hg38" ]]; then
+    sense=0; anti=0; probe="GAPDH,ACTB,MALAT1,EEF1A1"
+    for line in "${STRAND_GATE_GENES[@]}"; do
+      reg="${line% *}"; str="${line#* }"
+      read -r p m < <(r1_counts "$bam" "$MIN_MAPQ" "$reg")
+      if [[ "$str" == "+" ]]; then sense=$((sense + p)); anti=$((anti + m)); else sense=$((sense + m)); anti=$((anti + p)); fi
+    done
+  fi
+  local n=$((sense + anti)) frac="NA" measured="insufficient"
+  if (( n >= STRAND_GATE_MIN_READS )); then
+    frac=$(awk -v s="$sense" -v n="$n" 'BEGIN{printf "%.4f", s/n}')
+    measured=$(awk -v f="$frac" 'BEGIN{ if (f >= 0.9) print "sense"; else if (f <= 0.1) print "antisense"; else print "ambiguous" }')
+  fi
+  printf 'Sample\tProbe\tR1_reads\tR1_sense_fraction\tMeasured\tDeclared\n%s\t%s\t%d\t%s\t%s\t%s\n' \
+    "$sample" "${probe:-none}" "$n" "$frac" "$measured" "$READ1_STRAND" > "$out"
+  echo "[GATE] ${sample}: probe=${probe:-none} R1 reads=${n} R1 sense fraction=${frac} → measured ${measured}, declared ${READ1_STRAND}"
+  if [[ "$measured" == "sense" || "$measured" == "antisense" ]]; then
+    if [[ "$measured" != "$READ1_STRAND" ]]; then
+      if [[ "${STRAND_GATE}" -eq 1 ]]; then
+        echo "[ERROR] Strand gate: ${sample} reads as READ1_STRAND=${measured}, but ${READ1_STRAND} is declared." >&2
+        echo "        Fix READ1_STRAND (or LIBRARY_KIT) in 0_config.sh; STRAND_GATE=0 bypasses this check." >&2
+        exit 1
+      fi
+      echo "[WARN] Strand gate disabled (STRAND_GATE=0): ${sample} disagrees with READ1_STRAND=${READ1_STRAND}."
+    fi
+  else
+    echo "[WARN] Strand gate: ${sample} orientation not decided (${measured}); outputs follow READ1_STRAND=${READ1_STRAND}."
+  fi
+}
+
+###############################################################################
+# RPGC browsing tracks
+###############################################################################
+
+# Scale factor of the UNSTRANDED track from deepTools' own calculation (bamCoverage --verbose prints "Final
+# scaling factor"). Both strand files reuse it: with --normalizeUsing, deepTools would compute the factor on
+# each strand's own reads and put + and − on different scales. Reads `common` from the caller.
 unstranded_scale_factor() {
   local sample_name="$1"
-  local sorted_bam="$2"
   local sf_file="${TRACK_DIR}/${sample_name}.scale_factor"
   local bw_file="${TRACK_DIR}/${sample_name}.bw"
-  local bw_fwd="${TRACK_DIR}/${sample_name}_fwd.bw" bw_rev="${TRACK_DIR}/${sample_name}_rev.bw"
   local want_combined=0
   [[ "${COMBINED_BIGWIG:-1}" -eq 1 && ! -f "$bw_file" ]] && want_combined=1
   if [[ -z "${NORMALIZE:-}" || "$NORMALIZE" == "None" ]]; then
-    # no normalisation: the factor is 1, but the combined track is still built when it is wanted
     if (( want_combined )); then
       bamCoverage "${common[@]}" -o "$bw_file" >&2 || { echo "[ERROR] bamCoverage failed for ${sample_name}" >&2; rm -f "$bw_file"; return 1; }
     fi
     echo 1; return
   fi
-  if [[ -s "$sf_file" && "$sf_file" -nt "$sorted_bam" ]] && (( ! want_combined )); then
+  if [[ -s "$sf_file" ]] && (( ! want_combined )); then
     cat "$sf_file"; return
   fi
-  # Cache miss. Build the combined track if it is wanted; otherwise a throwaway probe restricted to the shortest
-  # contig >= 10 Mb (deepTools derives the factor from whole-BAM idxstats before any region work, so --region only
-  # shortens the coverage pass; the probe lands in TMPDIR, never beside the real tracks). Strand tracks built under
-  # an older factor are removed first so a resume can never leave the pair on two scales.
-  rm -f "$bw_fwd" "$bw_rev"
+  # Build the combined track if wanted; otherwise a throwaway probe on the shortest contig >= 10 Mb (deepTools
+  # derives the factor from whole-BAM counts before any region work; the probe lands in TMPDIR).
   local out="$bw_file" probe=0 region=() contig=""
   if (( ! want_combined )); then
     out="${TMPDIR:-/tmp}/${sample_name}.sf_probe.$$.bw"; probe=1
-    contig="$(samtools view -H "$sorted_bam" | awk -F'\t' '$1=="@SQ"{n="";l=0; for(i=2;i<=NF;i++){if($i~/^SN:/)n=substr($i,4); if($i~/^LN:/)l=substr($i,4)+0}; if(l>=10000000 && (best==""||l<bl)){best=n;bl=l}} END{print best}')"
+    contig="$(samtools view -H "${common[1]}" | awk -F'\t' '$1=="@SQ"{n="";l=0; for(i=2;i<=NF;i++){if($i~/^SN:/)n=substr($i,4); if($i~/^LN:/)l=substr($i,4)+0}; if(l>=10000000 && (best==""||l<bl)){best=n;bl=l}} END{print best}')"
     if [[ -n "$contig" ]]; then region=( --region "$contig" ); fi
   fi
   local vlog="${TRACK_DIR}/${sample_name}.bamCoverage_verbose.log"
@@ -109,7 +173,7 @@ unstranded_scale_factor() {
     rm -f "$out"
     return 1
   fi
-  cat "$vlog" >&2        # keep deepTools' own messages (blacklist counts, warnings) in the step log
+  grep -v -E "^(processing|Processing)" "$vlog" | tail -n 40 >&2 || true   # deepTools' own counts/warnings into the step log
   rm -f "$vlog"
   (( probe )) && rm -f "$out"
   echo "$sf" > "$sf_file"
@@ -117,125 +181,132 @@ unstranded_scale_factor() {
   echo "$sf"
 }
 
-# bigWig(s): optional unstranded + strand-separated (deeptools --filterRNAstrand)
 run_bamcoverage_tracks() {
   local sample_name="$1"
   local sorted_bam="$2"
-  local common=( -b "$sorted_bam" -p "$BAMCOV_CPU" -bs "$BINSIZE" --effectiveGenomeSize "$GENOMESIZE" --normalizeUsing "$NORMALIZE" --ignoreForNormalization "$IGNORE_CHR" )
-  [[ "${BAMCOV_IGNORE_DUP:-0}" -eq 1 ]] && common+=( --ignoreDuplicates )
-  [[ -f "${BLACKLIST:-}" ]] && common+=( --blackListFileName "$BLACKLIST" )
-
-  if [[ "${STRAND_BIGWIG:-0}" -ne 1 ]]; then
-    local bw_file="${TRACK_DIR}/${sample_name}.bw"
-    if [[ ! -f "$bw_file" ]]; then
-      bamCoverage "${common[@]}" -o "$bw_file"
-    fi
-    return
-  fi
+  local common=( -b "$sorted_bam" -p "$BAMCOV_CPU" -bs "$BINSIZE" --effectiveGenomeSize "$GENOMESIZE"
+                 --normalizeUsing "$NORMALIZE" --ignoreForNormalization "$IGNORE_CHR" --samFlagExclude 2308 )
+  # no --exactScaling: the sampled kept-fraction is within ~0.5 % of exact (PRO test 2026-12-11) at a fraction of the time
+  if [[ "${SE:-0}" -ne 1 ]]; then common+=( --samFlagInclude 2 ); fi   # proper pairs: drops R1 singletons that --filterRNAstrand mislabels
+  if [[ -f "${BLACKLIST:-}" ]]; then common+=( --blackListFileName "$BLACKLIST" ); fi
 
   local bw_file="${TRACK_DIR}/${sample_name}.bw"
   local bw_fwd="${TRACK_DIR}/${sample_name}_fwd.bw"
   local bw_rev="${TRACK_DIR}/${sample_name}_rev.bw"
-  if [[ "${COMBINED_BIGWIG:-1}" -eq 1 && ! -f "$bw_file" ]] || [[ ! -f "$bw_fwd" || ! -f "$bw_rev" ]]; then
-    local sf
-    sf=$(unstranded_scale_factor "$sample_name" "$sorted_bam") || exit 1
-    # strand tracks: same filters/blacklist as `common`, but ONE shared (all-reads) scale factor
-    local stranded=( "${common[@]}" )
-    stranded[${#stranded[@]}]=--scaleFactor; stranded[${#stranded[@]}]="$sf"
-    local i; for i in "${!stranded[@]}"; do
-      [[ "${stranded[$i]}" == "--normalizeUsing" ]] && stranded[$((i + 1))]=None
-    done
-    if [[ ! -f "$bw_fwd" ]]; then
-      bamCoverage "${stranded[@]}" --filterRNAstrand forward -o "$bw_fwd"
+  local sf_file="${TRACK_DIR}/${sample_name}.scale_factor"
+  local sc="${TRACK_DIR}/${sample_name}.tracks.params"
+  local sig; sig=$(params_sig "${sorted_bam##*/}" $(sig_args "${common[@]:2}") "STRAND_BIGWIG=${STRAND_BIGWIG}" "COMBINED_BIGWIG=${COMBINED_BIGWIG}" "READ1_STRAND=${READ1_STRAND}" "$BAMCOV_VERSION")
+  if ! params_current "$sc" "$sig" "$sorted_bam"; then
+    if [[ -e "$bw_file" || -e "$bw_fwd" || -e "$bw_rev" || -e "$sf_file" ]]; then
+      echo "[REBUILD] ${sample_name}: RPGC tracks predate the current BAM or settings (or have no ${sc##*/}); rebuilding all of them."
     fi
-    if [[ ! -f "$bw_rev" ]]; then
-      bamCoverage "${stranded[@]}" --filterRNAstrand reverse -o "$bw_rev"
-    fi
+    rm -f "$bw_file" "$bw_fwd" "$bw_rev" "$sf_file" "$sc"
   fi
+
+  if [[ "${STRAND_BIGWIG:-0}" -ne 1 ]]; then
+    if [[ ! -f "$bw_file" ]]; then
+      bamCoverage "${common[@]}" -o "$bw_file"
+    fi
+    params_write "$sc" "$sig" "${common[@]}" "$BAMCOV_VERSION"
+    return
+  fi
+
+  if [[ ( "${COMBINED_BIGWIG:-1}" -ne 1 || -f "$bw_file" ) && -f "$bw_fwd" && -f "$bw_rev" ]]; then
+    return                                   # every requested track exists and is current
+  fi
+  local sf
+  sf=$(unstranded_scale_factor "$sample_name") || exit 1
+  # strand tracks: same filters/blacklist as `common`, but ONE shared (all-reads) scale factor
+  local stranded=( "${common[@]}" )
+  stranded[${#stranded[@]}]=--scaleFactor; stranded[${#stranded[@]}]="$sf"
+  local i; for i in "${!stranded[@]}"; do
+    [[ "${stranded[$i]}" == "--normalizeUsing" ]] && stranded[$((i + 1))]=None
+  done
+  if [[ ! -f "$bw_fwd" ]]; then bamCoverage "${stranded[@]}" --filterRNAstrand "$DT_STRAND_FWD" -o "$bw_fwd"; fi
+  if [[ ! -f "$bw_rev" ]]; then bamCoverage "${stranded[@]}" --filterRNAstrand "$DT_STRAND_REV" -o "$bw_rev"; fi
+  params_write "$sc" "$sig" "${common[@]}" "strand: _fwd=--filterRNAstrand ${DT_STRAND_FWD}, _rev=${DT_STRAND_REV}" "scale factor: $sf" "$BAMCOV_VERSION"
 }
+
+###############################################################################
+# Pass 1: alignment (FASTQ-driven)
+###############################################################################
 
 if ! compgen -G "${GENOME_INDEX}.1.bt2*" > /dev/null; then
   echo "[ERROR] bowtie2 index not found at ${GENOME_INDEX}(.1.bt2) — is the NAS mounted / REF_ROOT set for a no-NAS node? (REF_ROOT=${REF_ROOT})" >&2
   exit 1
 fi
 
+bt2_opts=()
+read -r -a _tmp <<< "${BT2_PRESET:---very-sensitive-local}"; bt2_opts+=( "${_tmp[@]}" )
+if [[ -n "${BT2_EXTRA:-}" ]]; then read -r -a _tmp <<< "$BT2_EXTRA"; bt2_opts+=( "${_tmp[@]}" ); fi
+
+post_align_qc() {
+  local sample_name="$1" sorted_bam="$2"
+  local ix="${BAMQC_DIR}/${sample_name}.idxstats.txt" st="${BAMQC_DIR}/${sample_name}.stats"
+  [[ -s "$ix" && ! "$sorted_bam" -nt "$ix" ]] || samtools idxstats "$sorted_bam" > "$ix"
+  [[ -s "$st" && ! "$sorted_bam" -nt "$st" ]] || samtools stats "$sorted_bam" > "$st"
+  strand_gate "$sample_name" "$sorted_bam"
+}
+
 if [[ "${SE:-0}" -eq 1 ]]; then
-  # Single-end: *_trimmed.fq.gz, bowtie2 -U
-  trimmed_files=( "${TRIM_DIR}"/*_trimmed.fq.gz )
-  if (( ${#trimmed_files[@]} == 0 )); then
-    echo "[ERROR] No *_trimmed.fq.gz files found in $TRIM_DIR"
-    exit 1
-  fi
-  for R1 in "${trimmed_files[@]}"; do
-    base="$(basename "$R1" .fq.gz)"
-    if [[ "$base" == *_R1_trimmed ]]; then
-      sample_name="${base%_R1_trimmed}"
-    else
-      sample_name="${base%_trimmed}"
-    fi
-    sorted_bam="${BAM_DIR}/${sample_name}_sorted.bam"
-    bt2_log="${BAM_DIR}/${sample_name}_bowtie2.log"
-
-    if [[ -f "$sorted_bam" && -f "${sorted_bam}.bai" ]]; then
-      echo "[STEP2] Found existing BAM+BAI for $sample_name, skipping alignment."
-    else
-      echo "[STEP2] Aligning (single-end): $sample_name"
-      bt2_cmd=( bowtie2 -x "$GENOME_INDEX" -U "$R1" "${BT2_PRESET:---very-sensitive-local}" -p "$BT2_CPU" )
-      if [[ -n "${BT2_EXTRA:-}" ]]; then
-        read -r -a bt2_extra_arr <<< "$BT2_EXTRA"
-        bt2_cmd+=( "${bt2_extra_arr[@]}" )
-      fi
-      "${bt2_cmd[@]}" 2> "$bt2_log" \
-        | samtools sort -@ "$BT2_CPU" -o "$sorted_bam" -
-      samtools index "$sorted_bam"
-    fi
-
-    [[ ! -f "${BAMQC_DIR}/${sample_name}.idxstats.txt" ]] && samtools idxstats "$sorted_bam" > "${BAMQC_DIR}/${sample_name}.idxstats.txt"
-    [[ ! -f "${BAMQC_DIR}/${sample_name}.stats" ]] && samtools stats "$sorted_bam" > "${BAMQC_DIR}/${sample_name}.stats"
-
-    run_bamcoverage_tracks "$sample_name" "$sorted_bam"
-  done
-  [[ "$DELETE_TRIMMED_AFTER_ALIGN" -eq 1 ]] && rm -f "${TRIM_DIR}"/*_trimmed.fq.gz || true
+  fq_inputs=( "${TRIM_DIR}"/*_trimmed.fq.gz )
 else
-  # Paired-end
-  r1_files=( "${TRIM_DIR}"/*_R1_val_1.fq.gz )
-  if (( ${#r1_files[@]} == 0 )); then
-    echo "[ERROR] No *_R1_val_1.fq.gz files found in $TRIM_DIR"
+  fq_inputs=( "${TRIM_DIR}"/*_R1_val_1.fq.gz )
+fi
+existing_bams=( "${BAM_DIR}"/*_sorted.bam )
+
+if (( ${#fq_inputs[@]} == 0 )); then
+  if (( ${#existing_bams[@]} == 0 )); then
+    echo "[ERROR] No trimmed FASTQs in $TRIM_DIR and no *_sorted.bam in $BAM_DIR" >&2
     exit 1
   fi
-
-  for R1 in "${r1_files[@]}"; do
-    R2="${R1%_R1_val_1.fq.gz}_R2_val_2.fq.gz"
-    if [[ ! -f "$R2" ]]; then
-      echo "[WARN] Missing pair for $R1 (expected $R2). Skipping."
-      continue
+  echo "[STEP2] No trimmed FASTQs in $TRIM_DIR; using the ${#existing_bams[@]} existing BAM(s) (tracks only)."
+  for sorted_bam in "${existing_bams[@]}"; do
+    post_align_qc "$(basename "$sorted_bam" _sorted.bam)" "$sorted_bam"
+  done
+else
+  for R1 in "${fq_inputs[@]}"; do
+    if [[ "${SE:-0}" -eq 1 ]]; then
+      base="$(basename "$R1" .fq.gz)"
+      if [[ "$base" == *_R1_trimmed ]]; then sample_name="${base%_R1_trimmed}"; else sample_name="${base%_trimmed}"; fi
+      reads=( -U "$R1" )
+    else
+      R2="${R1%_R1_val_1.fq.gz}_R2_val_2.fq.gz"
+      if [[ ! -f "$R2" ]]; then
+        echo "[WARN] Missing pair for $R1 (expected $R2). Skipping."
+        continue
+      fi
+      sample_name="$(basename "$R1" _R1_val_1.fq.gz)"
+      reads=( -1 "$R1" -2 "$R2" )
     fi
-
-    sample_name="$(basename "$R1" _R1_val_1.fq.gz)"
     sorted_bam="${BAM_DIR}/${sample_name}_sorted.bam"
     bt2_log="${BAM_DIR}/${sample_name}_bowtie2.log"
 
     if [[ -f "$sorted_bam" && -f "${sorted_bam}.bai" ]]; then
       echo "[STEP2] Found existing BAM+BAI for $sample_name, skipping alignment."
     else
-      echo "[STEP2] Aligning: $sample_name"
-      bt2_cmd=( bowtie2 -x "$GENOME_INDEX" -1 "$R1" -2 "$R2" "${BT2_PRESET:---very-sensitive-local}" -p "$BT2_CPU" )
-      if [[ -n "${BT2_EXTRA:-}" ]]; then
-        read -r -a bt2_extra_arr <<< "$BT2_EXTRA"
-        bt2_cmd+=( "${bt2_extra_arr[@]}" )
-      fi
-      "${bt2_cmd[@]}" 2> "$bt2_log" \
-        | samtools sort -@ "$BT2_CPU" -o "$sorted_bam" -
+      echo "[STEP2] Aligning: $sample_name (${bt2_opts[*]})"
+      bowtie2 -x "$GENOME_INDEX" "${reads[@]}" "${bt2_opts[@]}" -p "$BT2_CPU" 2> "$bt2_log" \
+        | samtools sort -@ "$BT2_CPU" -T "${TMPDIR}/sort_${sample_name}_$$" -o "${sorted_bam}.tmp.bam" -
+      mv "${sorted_bam}.tmp.bam" "$sorted_bam"
       samtools index "$sorted_bam"
     fi
-
-    [[ ! -f "${BAMQC_DIR}/${sample_name}.idxstats.txt" ]] && samtools idxstats "$sorted_bam" > "${BAMQC_DIR}/${sample_name}.idxstats.txt"
-    [[ ! -f "${BAMQC_DIR}/${sample_name}.stats" ]] && samtools stats "$sorted_bam" > "${BAMQC_DIR}/${sample_name}.stats"
-
-    run_bamcoverage_tracks "$sample_name" "$sorted_bam"
+    post_align_qc "$sample_name" "$sorted_bam"
   done
 
-  [[ "$DELETE_TRIMMED_AFTER_ALIGN" -eq 1 ]] && rm -f "${TRIM_DIR}"/*_val_*.fq.gz || true
+  if [[ "$DELETE_TRIMMED_AFTER_ALIGN" -eq 1 ]]; then
+    if [[ "${SE:-0}" -eq 1 ]]; then rm -f "${TRIM_DIR}"/*_trimmed.fq.gz; else rm -f "${TRIM_DIR}"/*_val_*.fq.gz; fi
+  fi
 fi
+
+###############################################################################
+# Pass 2: tracks from the BAMs
+###############################################################################
+
+for bam in "${BAM_DIR}"/*_sorted.bam; do
+  sample_name="$(basename "$bam" _sorted.bam)"
+  echo "[TRACKS] ${sample_name}"
+  run_bamcoverage_tracks "$sample_name" "$bam"
+done
 
 echo "=== STEP 2 complete ==="

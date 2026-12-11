@@ -92,7 +92,7 @@ else
       --stringency "$TRIM_STRINGENCY" \
       --length "$TRIM_MIN_LENGTH" \
       --gzip \
-      "${a2_opts[@]}" \
+      ${a2_opts[@]+"${a2_opts[@]}"} \
       ${tg_extra[@]+"${tg_extra[@]}"} \
       "$R1" "$R2"
   done

@@ -64,6 +64,10 @@ for bam in "${sorted_bams[@]}"; do
   if [[ "${HOMER_SS_PE:-0}" -eq 1 ]]; then
     homer_extra+=( -sspe )
   fi
+  # tags must carry the RNA strand: -flip for antisense R1 (READ1_STRAND; lab csRNA libraries are sense)
+  if [[ "${READ1_STRAND:-sense}" == "antisense" ]]; then
+    homer_extra+=( -flip )
+  fi
   makeTagDirectory "$outdir" "$bam" "${homer_extra[@]}"
 done
 

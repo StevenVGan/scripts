@@ -28,9 +28,10 @@ source "${SCRIPT_DIR}/0_config.sh"
 
 log_start "5_multiqc"
 
-for c in samtools preseq plotFingerprint plotPCA plotCorrelation multiBamSummary multiqc; do
+for c in samtools plotFingerprint plotPCA plotCorrelation multiBamSummary multiqc; do
   check_cmd "$c"
 done
+if [[ "${RUN_PRESEQ:-1}" -eq 1 ]]; then check_cmd preseq; fi
 
 THREADS="${QC_THREADS:-8}"
 # BAMQC_DIR and MULTIQC_OUT are created in 0_config.sh; mkdir -p here is redundant but harmless
@@ -63,7 +64,7 @@ for bam in "${sorted_bams[@]}"; do
     echo "  - preseq skipped (RUN_PRESEQ=0)"
   elif [[ ! -f "$preseq_file" ]]; then
     echo "  - preseq lc_extrap -> $preseq_file"
-    preseq lc_extrap -B "$bam" -o "$preseq_file" -v
+    preseq lc_extrap -B "$bam" -o "$preseq_file" -v || { echo "  [WARN] preseq failed for $sample (continuing)"; rm -f "$preseq_file"; }
   fi
 done
 
