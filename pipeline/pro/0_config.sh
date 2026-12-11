@@ -2,18 +2,20 @@
 set -euo pipefail
 
 ###############################################################################
-# 0_config.sh — PRO-seq / GRO-seq fork (stranded tracks + strand flip + pausing index)
+# 0_config.sh — PRO-seq / GRO-seq pipeline (declared read orientation, RNA 3′-end tracks, pausing index)
 #
 # Purpose
-#   Central configuration file for the PRO-seq upstream pipeline.
-#   Forked from scripts/pipeline/csRNA/ with three PRO-seq-specific changes:
-#     1. PROSEQ_FLIP_STRAND=1 — PRO-seq R1 is the reverse complement of the
-#        nascent RNA (Kwak et al. 2013), so tag directories and stranded bigWigs
-#        must flip strand to represent the RNA strand.
-#     2. HOMER_STYLE=groseq — findPeaks -style groseq replaces the csRNA-only
-#        findcsRNATSS.pl; appropriate for nascent transcript detection.
-#     3. Step 4.3 replaced by pausing index + divergent eRNA analysis
-#        (scripts/pipeline/proseq/4.3_pausing_divergent.sh).
+#   Central configuration file for the PRO-seq upstream pipeline (forked from scripts/pipeline/csrna/).
+#   PRO-specific parts:
+#     1. READ1_STRAND (default sense) — the library's read-1 orientation relative to the RNA. Every
+#        strand-aware tool (bigWig labels, HOMER -flip, RNA 3′-end tracks, pausing counts) derives its
+#        setting from this one value; step 2 checks it against the data (strand gate) and stops on a
+#        mismatch. Replaces PROSEQ_FLIP_STRAND, which drove the tools in opposite senses (review
+#        2026-12-11: no value of it was correct).
+#     2. LIBRARY_KIT — adapter preset (e3420 | neb_small_rna | polya_se | custom).
+#     3. RNA 3′-end tracks (Pol II active site, single nucleotide, CPM) next to the RPGC browsing tracks.
+#     4. HOMER_STYLE=groseq transcript calls; step 4.3 = pausing index + divergent pairs.
+#     5. No de-duplication by default (no UMIs); PRO_DEDUP=fragment is an opt-in PE sensitivity mode.
 #
 # Expected environment
 #   - Prepends conda env "bio" to PATH when available (trim_galore, cutadapt,
@@ -40,6 +42,10 @@ CONDA_BIO_ENV="${CONDA_BIO_ENV:-${HOME}/miniforge3/envs/bio}"
 if [[ -n "${CONDA_BIO_ENV}" && -d "${CONDA_BIO_ENV}/bin" ]]; then
   export PATH="${CONDA_BIO_ENV}/bin:${PATH}"
 fi
+# preseq does not solve inside bio on glibc-2.23 nodes (genome1); it lives in its own env. APPEND, so the
+# env's other tools never shadow bio's.
+PRESEQ_ENV="${PRESEQ_ENV:-${HOME}/miniforge3/envs/preseq}"
+[[ -d "${PRESEQ_ENV}/bin" ]] && export PATH="${PATH}:${PRESEQ_ENV}/bin"
 
 # ---- Directories ----
 RAW_DIR="${BASE}/data"              # 1_trim_qc input
@@ -62,58 +68,133 @@ LOG_DIR="${BASE}/logs"
 # stays off /tmp regardless. Lives under the standard, git-ignored scratch/. Override with PIPELINE_TMPDIR=/path.
 TMPDIR="${PIPELINE_TMPDIR:-${BASE}/scratch/tmp}"; export TMPDIR
 
-# ---- Single-end mode (SE=1) vs paired-end (SE=0, default) ----
-SE="${SE:-0}"
+# ---- Library chemistry: kit preset + read-1 orientation -------------------
+# LIBRARY_KIT sets the adapter defaults (and SE / poly-A defaults for the 2015 chemistry):
+#   e3420          NEB E3420 Low-bias Small RNA (2025-): R1 auto-detected (TruSeq AGATCGGAAGAGC...),
+#                  R2 3′ adapter = TruSeq Read-2 AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT. The small-RNA 5′
+#                  adapter left 57 % of HEK293T R2 untrimmed and dropped concordant pairs 94 → 67 %.
+#   neb_small_rna  legacy NEB small-RNA kits (E7300/E7330/E7560; PRO 2023-24): R2 3′ adapter = Illumina
+#                  small-RNA 5′ adaptor read-through GATCGTCGGACTGTAGAACTCTGAAC.
+#   polya_se       2015 poly-A-tailed single-end GRO/PRO (e.g. PRO_151113): SE=1, the poly-A tail is the
+#                  3′ adapter → RUN_POLYA_TRIM=1 by default; consider TRIM_2COLOUR=0 for HiSeq-era runs.
+#   custom         nothing preset; set SMALL_RNA_5P_ADAPTER (and SE) yourself.
+LIBRARY_KIT="${LIBRARY_KIT:-e3420}"
+case "$LIBRARY_KIT" in
+  e3420)         _KIT_R2_ADAPTER="AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"; _KIT_SE=0; _KIT_POLYA=0 ;;
+  neb_small_rna) _KIT_R2_ADAPTER="GATCGTCGGACTGTAGAACTCTGAAC";        _KIT_SE=0; _KIT_POLYA=0 ;;
+  polya_se)      _KIT_R2_ADAPTER="";                                  _KIT_SE=1; _KIT_POLYA=1 ;;
+  custom)        _KIT_R2_ADAPTER="";                                  _KIT_SE=0; _KIT_POLYA=0 ;;
+  *) echo "ERROR: LIBRARY_KIT='${LIBRARY_KIT}' (expected e3420 | neb_small_rna | polya_se | custom)" >&2
+     return 1 2>/dev/null || exit 1 ;;
+esac
+
+# READ1_STRAND: orientation of read 1 relative to the RNA.
+#   sense      R1 reads the RNA 5′→3′ (standard small-RNA kits: E3420, legacy NEB, poly-A-tailed 2015).
+#              Measured 2026-12-11 on every lab PRO library (2015 SE, 2023, 2024, 2026 HEK293T) and csRNA:
+#              45S rRNA k-mers 119,304 sense vs 15 antisense (HEK), similar in all others. In PE the RNA
+#              3′ end (Pol II active site) is the R2 5′ base.
+#   antisense  Kwak 2013 / Mahat 2016 adapter layout (R1 = reverse complement, R1 5′ base = RNA 3′ end).
+# Every strand-aware output derives from this value; step 2's strand gate measures it per BAM and stops
+# the run if the data disagree (STRAND_GATE=0 to bypass, e.g. a genome without the rDNA contig).
+READ1_STRAND="${READ1_STRAND:-sense}"
+case "$READ1_STRAND" in
+  sense|antisense) ;;
+  *) echo "ERROR: READ1_STRAND='${READ1_STRAND}' (expected sense | antisense)" >&2; return 1 2>/dev/null || exit 1 ;;
+esac
+if [[ -n "${PROSEQ_FLIP_STRAND:-}" ]]; then
+  echo "ERROR: PROSEQ_FLIP_STRAND is retired (it inverted the HOMER tags and the single-end pausing index at" >&2
+  echo "       its default, and the bigWigs at 0). Unset it and declare READ1_STRAND=sense|antisense instead." >&2
+  return 1 2>/dev/null || exit 1
+fi
+STRAND_GATE="${STRAND_GATE:-1}"
+
+# ---- Single-end mode (SE=1) vs paired-end (SE=0) ----
+SE="${SE:-$_KIT_SE}"
 [[ "$SE" -eq 1 ]] && MACS3_FORMAT="${MACS3_FORMAT:-BAM}" || MACS3_FORMAT="${MACS3_FORMAT:-BAMPE}"
+
+# ---- Duplicates -----------------------------------------------------------
+# No de-duplication by default: these libraries have no UMIs, and position duplicates at pause sites are
+# biological (review 2026-12-11; PEPPRO, proseq2.0, nf-core/nascent and HOMER's nascent-RNA guidance agree).
+# PRO_DEDUP=fragment (PE only) removes pairs with identical both ends (samtools markdup -r) as a sensitivity
+# analysis. It writes a parallel output tree (align/bam/fdedup, align/track_fdedup, align/tags_fdedup,
+# peaks/homer_fdedup, pausing_fdedup, multiqc_fdedup) so both versions can be compared; every output and
+# every normalisation in that mode uses the de-duplicated reads.
+PRO_DEDUP="${PRO_DEDUP:-none}"
+case "$PRO_DEDUP" in
+  none) ;;
+  fragment) if [[ "$SE" -eq 1 ]]; then
+              echo "ERROR: PRO_DEDUP=fragment needs paired-end data (SE dedup can only be by position, which collapses pause stacks)" >&2
+              return 1 2>/dev/null || exit 1
+            fi ;;
+  *) echo "ERROR: PRO_DEDUP='${PRO_DEDUP}' (expected none | fragment)" >&2; return 1 2>/dev/null || exit 1 ;;
+esac
 
 # ---- Step toggles (used by run_all.sh) ----
 RUN_TRIM="${RUN_TRIM:-1}"
-RUN_POLYA_TRIM="${RUN_POLYA_TRIM:-0}"  # 1.1_polya_trim.sh — enable per project when FastQC flags poly-A/T
+RUN_POLYA_TRIM="${RUN_POLYA_TRIM:-$_KIT_POLYA}"  # 1.1_polya_trim.sh — on for LIBRARY_KIT=polya_se; else enable when FastQC flags poly-A
 RUN_BOWTIE2="${RUN_BOWTIE2:-1}"
 RUN_HOMER_TAGS="${RUN_HOMER_TAGS:-1}"
 RUN_PEAK_MACS3="${RUN_PEAK_MACS3:-0}"  # rarely appropriate for nascent RNA
 RUN_PEAK_HOMER="${RUN_PEAK_HOMER:-1}"  # findPeaks -style groseq (transcript calls)
 RUN_PAUSING="${RUN_PAUSING:-1}"        # 4.3_pausing_divergent.sh
 RUN_QC="${RUN_QC:-1}"
+# 5_qc.sh preseq lc_extrap (-P for PE). Off by default: pause stacks make position-level complexity
+# uninterpretable, and it takes hours per deep BAM. The fragment-level duplicate rate (RUN_DUP_QC) is the
+# complexity readout for PE PRO libraries.
+RUN_PRESEQ="${RUN_PRESEQ:-0}"
+RUN_DUP_QC="${RUN_DUP_QC:-1}"   # 5_qc.sh: samtools markdup stats (fragment level, PE only; nothing removed)
 
 # ---- Poly-A / poly-T trim (1.1) ------------------------------------------
 # Only consulted when RUN_POLYA_TRIM=1. Defaults match cutadapt's usual.
 POLYA_MIN_STRETCH="${POLYA_MIN_STRETCH:-10}"    # minimum A/T run length to trim
 POLYA_ERROR_RATE="${POLYA_ERROR_RATE:-0.1}"     # cutadapt -e
 
-# ---- PRO-seq strand handling ---------------------------------------------
-# PRO-seq R1 is the reverse complement of the nascent RNA (biotin-NTP run-on →
-# streptavidin pulldown → small-RNA library prep places the 5′ Illumina adapter
-# on the RNA's 3′ end). R1 therefore maps to the OPPOSITE strand of the RNA.
-#   1 → HOMER makeTagDirectory gets -flip, and bamCoverage --filterRNAstrand
-#       labels are SWAPPED so ${sample}_fwd.bw = RNA on + strand.
-#   0 → leave strand as-aligned (csRNA-style; useful for PRO-cap variants).
-PROSEQ_FLIP_STRAND="${PROSEQ_FLIP_STRAND:-1}"
-
 # ---- Trimming (1_trim_qc) — PRO-seq small-RNA chemistry ------------------
-# PRO-seq inserts ~30–40 nt (similar to csRNA); min length 20 avoids garbage.
-# --nextseq handles polyG tails from NovaSeq/NextSeq 2-color chemistry.
+# PRO-seq inserts ~20–100 nt; min length 20 avoids garbage.
 TRIM_STRINGENCY=5
 TRIM_MIN_LENGTH=20
 TRIM_QUAL=25
 TRIM_CPU=8
+# 1: --nextseq (2-colour NextSeq/NovaSeq poly-G aware quality trim); 0: --quality (4-colour HiSeq-era runs,
+# where --nextseq strips genuine trailing G bases).
+TRIM_2COLOUR="${TRIM_2COLOUR:-1}"
 TRIM_GALORE_EXTRA="${TRIM_GALORE_EXTRA:-}"
-# Illumina Small RNA 5′ adapter — appears at R2 3′ end when insert < read length.
-# PRO-seq uses small-RNA chemistry so the same readthrough concern applies.
-SMALL_RNA_5P_ADAPTER="${SMALL_RNA_5P_ADAPTER:-GATCGTCGGACTGTAGAACTCTGAAC}"
+# R2 3′ adapter, passed to Trim Galore as --adapter2 (R2 is trimmed with THIS sequence only; R1 is
+# auto-detected). Default comes from LIBRARY_KIT. `${VAR-default}` on purpose: SMALL_RNA_5P_ADAPTER=""
+# disables --adapter2 (both mates auto-detected). The name is historical; for E3420 it is the TruSeq R2 adapter.
+SMALL_RNA_5P_ADAPTER="${SMALL_RNA_5P_ADAPTER-$_KIT_R2_ADAPTER}"
 
 # ---- Alignment (2_bowtie2) -----------------------------------------------
 BT2_CPU=12
 BAMCOV_CPU=8
-# Stranded PE orientation from library chemistry: TruSeq-style PRO-seq = "--fr".
+# bowtie2 preset. End-to-end (--very-sensitive) keeps 20–22 nt inserts (local mode's score floor exceeds a
+# perfect match for L ≤ 22: 0 % of 20–21-nt reads aligned) and does not soft-clip the RNA ends.
+# --dovetail tolerates mates that overshoot each other by residual adapter bases. Measured on 500k HEK293T
+# E3420 pairs (2026-12-11): concordant 93.5 % local, 94.5 % end-to-end, 96.3 % end-to-end + --dovetail.
+# Needs the right R2 adapter (LIBRARY_KIT): with adapter left in R2, end-to-end pairing collapses.
+BT2_PRESET="${BT2_PRESET:---very-sensitive}"
+BT2_PE_FLAGS="${BT2_PE_FLAGS---dovetail}"
+# Extra bowtie2 args. Mate orientation (--fr, bowtie2's default) has no bearing on strand: strand comes
+# from READ1_STRAND only.
 BT2_EXTRA="${BT2_EXTRA:-}"
-# 1: emit strand-separated bigWigs (_fwd.bw / _rev.bw via bamCoverage --filterRNAstrand).
+# 1: emit strand-separated bigWigs (_fwd.bw = RNA on +, _rev.bw = RNA on −).
 STRAND_BIGWIG="${STRAND_BIGWIG:-1}"
 # When STRAND_BIGWIG=1: also emit unstranded ${sample}.bw.
 COMBINED_BIGWIG="${COMBINED_BIGWIG:-1}"
+# 1: single-nucleotide RNA 3′-end tracks (Pol II active site): ${sample}_3p_{fwd,rev}.cpm.bw (CPM) and
+# .raw.bw (counts; dREG/PINTS-style input, and the source of step 4.3's pausing counts).
+RNA3P_TRACKS="${RNA3P_TRACKS:-1}"
 # 1: HOMER makeTagDirectory -sspe (stranded PE). Forced off for SE.
 HOMER_SS_PE="${HOMER_SS_PE:-1}"
 [[ "$SE" -eq 1 ]] && HOMER_SS_PE=0
+# HOMER makeTagDirectory -tbp <#> (max tags per bp). EMPTY = no cap (default): without UMIs, pause stacks
+# are biological, and in PE -sspe tag dirs -tbp 1 collapses identical short fragments exactly where paused
+# RNAs are. HOMER_TBP=3 reproduces the lab's 2017–2023 published GRO/PRO convention when comparability matters.
+HOMER_TBP="${HOMER_TBP:-}"
+# Mapping-quality floor for every read-counting output (tracks, 3′-end tracks, pausing counts); HOMER's own
+# default is also 10. The read sets still differ in other filters: HOMER tag dirs keep non-proper pairs and
+# blacklisted/unplaced reads, while the tracks and pausing counts use proper pairs with TRACK_BLACKLIST removed.
+MIN_MAPQ="${MIN_MAPQ:-10}"
 
 # ---- Reference (hg38) ----
 GENOME="${GENOME:-hg38}"
@@ -127,12 +208,21 @@ QC_THREADS=8
 BAMQC_REGION="chr19"
 
 # ---- Coverage / deepTools (2_bowtie2: bamCoverage) -----------------------
+# The RPGC tracks are whole-read coverage for browsing (their unit scales as 1/read length, so compare
+# libraries on the CPM RNA 3′-end tracks). Both families drop MAPQ < MIN_MAPQ, read pairs that are not
+# proper pairs (PE), and everything in TRACK_BLACKLIST (default adds chrM and the unplaced contigs, which
+# hold the rDNA arrays: rDNA/chrM/unplaced reads were 72–80 % of single-base spikes, 2026-12-11), and those
+# reads leave the normalisation denominator too.
 BINSIZE=10
 GENOMESIZE=2913022398          # deepTools hg38 effective genome size
 NORMALIZE="RPGC"
 IGNORE_CHR="chrM"
-# PRO-seq dynamic range resembles RNA-seq — do not routinely deduplicate.
-BAMCOV_IGNORE_DUP="${BAMCOV_IGNORE_DUP:-0}"
+# BAMCOV_IGNORE_DUP is retired for PRO (deepTools position dedup collapses pause stacks, and with RPGC it
+# reproduced the CnR (1 − dup) scaling bug). Use PRO_DEDUP=fragment for a de-duplicated sensitivity run.
+if [[ "${BAMCOV_IGNORE_DUP:-0}" -ne 0 ]]; then
+  echo "ERROR: BAMCOV_IGNORE_DUP is retired for PRO-seq; use PRO_DEDUP=fragment (PE) instead." >&2
+  return 1 2>/dev/null || exit 1
+fi
 
 # ---- Space saving (2_bowtie2) --------------------------------------------
 DELETE_TRIMMED_AFTER_ALIGN=1
@@ -141,7 +231,14 @@ DELETE_TRIMMED_AFTER_ALIGN=1
 # Groups file format: ip_bam<TAB>control_bam<TAB>name<TAB>type
 #   (control "-"/"none"/"NA" = no control; type TF|Histone — ignored by -style groseq)
 PEAKCALL_GROUPS_FILE="${PEAKCALL_GROUPS_FILE:-${BASE}/peakcall_groups.tsv}"
+# BLACKLIST="none" opts out explicitly; a path that does not exist is an error (a silently dropped
+# blacklist shifted the RPGC factor 10–20 % and drew the chr21 rDNA).
 BLACKLIST="${BLACKLIST:-${HOME}/work/ref/blacklist/${GENOME}/${GENOME}-blacklist.v2.bed}"
+# Tracks, 3′-end tracks and their denominators: ENCODE blacklist + chrM + unplaced/random contigs.
+TRACK_BLACKLIST="${TRACK_BLACKLIST:-$( [[ -f "${BLACKLIST%.bed}.plus_chrM_unplaced.bed" ]] && echo "${BLACKLIST%.bed}.plus_chrM_unplaced.bed" || echo "$BLACKLIST")}"
+# HOMER transcripts are dropped only when >= PEAK_BLACKLIST_FRAC of their length is blacklisted.
+PEAK_BLACKLIST="${PEAK_BLACKLIST:-$TRACK_BLACKLIST}"
+PEAK_BLACKLIST_FRAC="${PEAK_BLACKLIST_FRAC:-0.5}"
 
 # MACS3 (4.1) — off by default; kept available for specific analyses.
 MACS3_CMD="macs3"
@@ -154,22 +251,50 @@ MACS3_BROAD_CUTOFF=0.10
 HOMER_STYLE="${HOMER_STYLE:-groseq}"
 
 # ---- Pausing index + divergent TSS (4.3) ---------------------------------
-# Annotation: BED12 transcript file (Steven's convention at ~/work/ref/annot/<genome>/).
-GENE_ANNOT_BED="${GENE_ANNOT_BED:-${HOME}/work/ref/annot/${GENOME}/${GENOME}_annot_genome.bed}"
-# Promoter window half-width (bp around TSS) for the numerator of the pausing index.
-TSS_WINDOW="${TSS_WINDOW:-250}"
-# Gene body starts this many bp downstream of TSS (excluding promoter region).
-GB_START="${GB_START:-500}"
-# Minimum gene length (bp) to include (need meaningful gene body downstream of GB_START).
-GB_MIN_LEN="${GB_MIN_LEN:-1000}"
+# One TSS per gene: the Ensembl_canonical transcript of every protein_coding / lncRNA gene on the primary
+# chromosomes of PI_GTF. Counts are RNA 3′ ends (Pol II active sites, from the raw 3′-end tracks), so each
+# fragment counts once, on its own strand.
+PI_GTF="${PI_GTF:-${HOME}/work/ref/annot/${GENOME}/gencode.v45.primary_assembly.annotation.gtf.gz}"
+PI_GENE_TYPES="${PI_GENE_TYPES:-protein_coding,lncRNA}"
+PI_PROM_UP="${PI_PROM_UP:-50}"          # promoter-proximal window: TSS − PI_PROM_UP ..
+PI_PROM_DOWN="${PI_PROM_DOWN:-300}"     #                           .. TSS + PI_PROM_DOWN
+PI_GB_START="${PI_GB_START:-500}"       # gene body: TSS + PI_GB_START ..
+PI_GB_END_TRIM="${PI_GB_END_TRIM:-500}" #            .. TES − PI_GB_END_TRIM
+PI_GB_MIN_LEN="${PI_GB_MIN_LEN:-1000}"  # minimum gene-body window length (bp)
+PI_EXCLUDE_OVERLAP="${PI_EXCLUDE_OVERLAP:-1}"  # drop genes whose TSS−UP..TES overlaps another selected gene on the same strand
+# Summary (MultiQC median/quartiles): genes with promoter + gene-body counts >= PI_MIN_COUNT and gene body > 0
+# in EVERY sample (one common gene set), after binomial thinning of every sample to the smallest library's
+# 3′-end total when PI_DEPTH_MATCH=1 (the median PI rose 23 % at half depth without it). Per-gene tables keep
+# raw counts; pausing/pi_counts_matrix.tsv is the input for a count model (README: DESeq2 region × condition).
+PI_MIN_COUNT="${PI_MIN_COUNT:-20}"
+PI_DEPTH_MATCH="${PI_DEPTH_MATCH:-1}"
+PI_SEED="${PI_SEED:-20261211}"
 # Divergent eRNA detection: max distance (bp) upstream of a + transcript's 5′
 # end to accept an antisense (- strand) call from findPeaks as its divergent pair.
 DIVERGENT_WINDOW="${DIVERGENT_WINDOW:-1000}"
 
+# ---- Analysis read set + output trees -------------------------------------
+# PRO_DEDUP=none: downstream steps read align/bam. PRO_DEDUP=fragment: they read align/bam/fdedup and
+# write to parallel *_fdedup trees (never mixed with the default outputs).
+if [[ "$PRO_DEDUP" == "fragment" ]]; then
+  ANALYSIS_BAM_DIR="${BAM_DIR}/fdedup"
+  TRACK_DIR="${ALIGN_DIR}/track_fdedup"
+  TAG_DIR="${ALIGN_DIR}/tags_fdedup"
+  MACS3_DIR="${PEAK_DIR}/macs3_fdedup"
+  HOMER_PEAK_DIR="${PEAK_DIR}/homer_fdedup"
+  PAUSING_DIR="${BASE}/pausing_fdedup"
+  MULTIQC_OUT="${BASE}/multiqc_fdedup"
+  # PEAKCALL_GROUPS_FILE is shared: 4.1/4.2 resolve BAM names against ANALYSIS_BAM_DIR and find tag dirs
+  # by sample name, so the same rows address the de-duplicated set.
+else
+  ANALYSIS_BAM_DIR="${BAM_DIR}"
+fi
+ANALYSIS_BAMQC_DIR="${ANALYSIS_BAM_DIR}/bamqc"
+
 ###############################################################################
 # Helpers
 ###############################################################################
-mkdir -p "$TMPDIR" "$RAW_DIR" "$TRIM_DIR" "$ALIGN_DIR" "$BAM_DIR" "$TRACK_DIR" "$BAMQC_DIR" "$TAG_DIR" "$PEAK_DIR" "$MACS3_DIR" "$HOMER_PEAK_DIR" "$PAUSING_DIR" "$LOG_DIR" "$MULTIQC_OUT"
+mkdir -p "$TMPDIR" "$RAW_DIR" "$TRIM_DIR" "$ALIGN_DIR" "$BAM_DIR" "$TRACK_DIR" "$BAMQC_DIR" "$TAG_DIR" "$PEAK_DIR" "$MACS3_DIR" "$HOMER_PEAK_DIR" "$PAUSING_DIR" "$LOG_DIR" "$MULTIQC_OUT" "$ANALYSIS_BAM_DIR" "$ANALYSIS_BAMQC_DIR"
 
 check_cmd() {
   local cmd="$1"
@@ -187,6 +312,28 @@ check_cmd_string() {
     echo "ERROR: Required command '$first' not found in PATH (needed for: $cmdstr)" >&2
     exit 1
   fi
+}
+
+# ---- Parameter sidecars (rebuild cached outputs when their inputs or settings change) ----
+# params_sig ARG... -> short hash of the arguments (one per line).
+params_sig() { printf '%s\n' "$@" | sha1sum | cut -c1-12; }
+# params_current SIDECAR SIG [DEP...] -> 0 when SIDECAR exists, holds SIG on its first line, and no DEP is newer.
+params_current() {
+  local sc="$1" sig="$2"; shift 2
+  [[ -s "$sc" ]] || return 1
+  [[ "$(head -n1 "$sc")" == "$sig" ]] || return 1
+  local d; for d in "$@"; do [[ -e "$d" && "$d" -nt "$sc" ]] && return 1; done
+  return 0
+}
+# params_write SIDECAR SIG ARG... -> SIG on line 1, then the human-readable arguments.
+params_write() { local sc="$1" sig="$2"; shift 2; { echo "$sig"; printf '%s\n' "$@"; } > "$sc"; }
+
+# require_blacklist PATH -> exits unless PATH exists or is "none" (explicit opt-out).
+require_blacklist() {
+  local bl="$1"
+  [[ "$bl" == "none" || -f "$bl" ]] && return 0
+  echo "ERROR: blacklist not found: $bl (set BLACKLIST/TRACK_BLACKLIST=none to run without one)" >&2
+  exit 1
 }
 
 log_start() {

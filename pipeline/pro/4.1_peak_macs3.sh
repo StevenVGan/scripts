@@ -57,8 +57,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
 
   if [[ -f "$ip_spec" ]]; then
     ip_file="$ip_spec"
-  elif [[ -f "${BAM_DIR}/${ip_spec}" ]]; then
-    ip_file="${BAM_DIR}/${ip_spec}"
+  elif [[ -f "${ANALYSIS_BAM_DIR}/${ip_spec}" ]]; then
+    ip_file="${ANALYSIS_BAM_DIR}/${ip_spec}"
   else
     echo "[WARN] IP BAM not found for '$ip_spec'. Skipping $name"
     continue
@@ -73,8 +73,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
   if [[ "$use_control" -eq 1 ]]; then
     if [[ -f "$ctrl_spec" ]]; then
       control_file="$ctrl_spec"
-    elif [[ -f "${BAM_DIR}/${ctrl_spec}" ]]; then
-      control_file="${BAM_DIR}/${ctrl_spec}"
+    elif [[ -f "${ANALYSIS_BAM_DIR}/${ctrl_spec}" ]]; then
+      control_file="${ANALYSIS_BAM_DIR}/${ctrl_spec}"
     else
       echo "[WARN] Control BAM not found for '$ctrl_spec'. Skipping $name"
       continue
@@ -92,6 +92,7 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
     --outdir "$MACS3_DIR"
     --tempdir "$TMPDIR"
     --name "$name"
+    --keep-dup all   # PRO without UMIs: duplicates at pause sites are biological
   )
   [[ "$use_control" -eq 1 ]] && macs_cmd+=( -c "$control_file" )
   [[ "$type_upper" == "HISTONE" ]] && macs_cmd+=( --broad --broad-cutoff "$MACS3_BROAD_CUTOFF" )

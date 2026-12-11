@@ -6,16 +6,14 @@ shopt -s nullglob
 # 1.1_polya_trim.sh — OPTIONAL poly-A / poly-T removal after step 1
 #
 # Why this step exists
-#   Some PRO-seq libraries (notably early MCF7 runs) carry high poly-A content
-#   past adapter trimming — most likely mature mRNA / poly(A)+ carryover
-#   through the nuclear run-on. Because PRO-seq R1 is the reverse complement
-#   of the nascent RNA:
-#     - poly(A) at the 3′ end of the ORIGINAL RNA (mRNA tail / mRNA
-#       contamination) → appears as poly-T at the 5′ end of R1;
-#     - poly(A) visible in the READS (FastQC "AAAA..." overrepresented) arises
-#       when inserts span into genomic A-tracts or when the library has sense-
-#       oriented contaminants — trim these from the 3′ end of R1 as well.
-#   Trimming both poly-A (3′) and poly-T (5′) is the safe default.
+#   In the poly-A-tailed chemistry (LIBRARY_KIT=polya_se, e.g. PRO_151113) the RNA's 3′ end is extended
+#   with poly-A before library prep, so the poly-A IS the 3′ adapter: R1 (RNA sense) runs into it when
+#   the insert is shorter than the read (~12 % of reads in 151113). Trimming it also exposes the RNA 3′
+#   end (Pol II active site) at the read's 3′ end. RUN_POLYA_TRIM defaults to 1 for that kit.
+#   Other kits: enable only when FastQC flags poly-A/poly-T (e.g. mRNA carry-over). The 5′ poly-T trim is
+#   kept for symmetry with older runs; it rarely fires on R1-sense libraries.
+#   Open question (review 2026-12-11, Steven's call): for polya_se, `-a A{20}` with a small -O (3–5)
+#   would trim shorter tail remnants at the cost of clipping genomic A-runs.
 #
 # Input
 #   Already-trimmed step-1 output:

@@ -17,19 +17,21 @@ shopt -s nullglob
 #     - the "type" column in column 4 is IGNORED for PRO-seq — HOMER_STYLE from
 #       0_config.sh (default "groseq") is used instead.
 #
-#   If PEAKCALL_GROUPS_FILE does not exist, this script auto-creates a default
-#   one (one row per _sorted.bam, no control, type=TF) so you can run without
-#   editing anything.
+#   If PEAKCALL_GROUPS_FILE does not exist or has no rows (the new_project.sh template is comments only),
+#   this script writes one row per analysis BAM (no control, type=TF) so you can run without editing.
+#   BAM names resolve against ANALYSIS_BAM_DIR (align/bam, or align/bam/fdedup with PRO_DEDUP=fragment).
 #
 # Flow per group
 #   1) findPeaks $tag_dir -style $HOMER_STYLE [-i $ctrl_tag_dir] -o $out_file
 #   2) annotatePeaks.pl → ${name}.annotatePeaks.txt
-#   3) Save findPeaks header lines to ${name}_${suffix}_stats.txt; remove the
-#      full peak .txt (findPeaks output is large and not used after annotation).
-#   4) Filter annotatePeaks by blacklist.
+#   3) Save findPeaks header lines to ${name}_${suffix}_stats.txt; gzip the full findPeaks table
+#      (transcript read counts per call, for later use).
+#   4) Drop transcripts with >= PEAK_BLACKLIST_FRAC of their length in PEAK_BLACKLIST (default: ENCODE
+#      blacklist + chrM + unplaced contigs, half the length). A 1-bp overlap used to drop whole transcripts.
 #
 # Outputs
 #   - ${HOMER_PEAK_DIR}/${name}_${suffix}_stats.txt  (headers only, for QC)
+#   - ${HOMER_PEAK_DIR}/${name}_${suffix}.txt.gz     (full findPeaks table)
 #   - ${HOMER_PEAK_DIR}/${name}.annotatePeaks.txt    (annotated, blacklist-filtered)
 #
 #   suffix by style:  groseq → "transcripts", histone → "regions", else → "peaks"
@@ -50,13 +52,15 @@ echo "[INFO] Groups file:      $PEAKCALL_GROUPS_FILE"
 echo "[INFO] Tag dir:          $TAG_DIR"
 echo "[INFO] HOMER peak dir:   $HOMER_PEAK_DIR"
 echo "[INFO] GENOME:           $GENOME"
-echo "[INFO] BLACKLIST:        $BLACKLIST"
+echo "[INFO] PEAK_BLACKLIST:   $PEAK_BLACKLIST (drop at >= ${PEAK_BLACKLIST_FRAC} of length)"
 
-# Auto-create groups file if missing (PRO-seq default: one row per BAM, no control).
-if [[ ! -f "$PEAKCALL_GROUPS_FILE" ]]; then
-  echo "[INFO] Groups file not found — auto-generating: $PEAKCALL_GROUPS_FILE"
-  : > "$PEAKCALL_GROUPS_FILE"
-  for bam in "${BAM_DIR}"/*_sorted.bam; do
+require_blacklist "$PEAK_BLACKLIST"
+
+# Auto-create groups rows if the file is missing or has none (PRO-seq default: one row per BAM, no control).
+if [[ ! -f "$PEAKCALL_GROUPS_FILE" ]] || ! grep -q -v -E '^[[:space:]]*(#|$)' "$PEAKCALL_GROUPS_FILE"; then
+  echo "[INFO] Groups file missing or without rows — writing one row per BAM: $PEAKCALL_GROUPS_FILE"
+  [[ -f "$PEAKCALL_GROUPS_FILE" ]] || : > "$PEAKCALL_GROUPS_FILE"
+  for bam in "${ANALYSIS_BAM_DIR}"/*_sorted.bam; do
     [[ -f "$bam" ]] || continue
     b="$(basename "$bam")"
     n="$(basename "$bam" _sorted.bam)"
@@ -69,8 +73,7 @@ if [[ ! -s "$PEAKCALL_GROUPS_FILE" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$BLACKLIST" ]]; then
-  echo "[WARN] Blacklist not found; will skip blacklist filtering on annotatePeaks."
+if [[ "$PEAK_BLACKLIST" == "none" ]]; then
   SKIP_BLACKLIST=1
 else
   SKIP_BLACKLIST=0
@@ -103,8 +106,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
 
   if [[ -f "$ip_spec" ]]; then
     ip_file="$ip_spec"
-  elif [[ -f "${BAM_DIR}/${ip_spec}" ]]; then
-    ip_file="${BAM_DIR}/${ip_spec}"
+  elif [[ -f "${ANALYSIS_BAM_DIR}/${ip_spec}" ]]; then
+    ip_file="${ANALYSIS_BAM_DIR}/${ip_spec}"
   else
     echo "[WARN] IP BAM not found for '$ip_spec'. Skipping $name"
     continue
@@ -126,8 +129,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
   if [[ "$use_control" -eq 1 ]]; then
     if [[ -f "$ctrl_spec" ]]; then
       ctrl_bam="$ctrl_spec"
-    elif [[ -f "${BAM_DIR}/${ctrl_spec}" ]]; then
-      ctrl_bam="${BAM_DIR}/${ctrl_spec}"
+    elif [[ -f "${ANALYSIS_BAM_DIR}/${ctrl_spec}" ]]; then
+      ctrl_bam="${ANALYSIS_BAM_DIR}/${ctrl_spec}"
     else
       echo "[WARN] Control not found for '$ctrl_spec'. Skipping $name"
       continue
@@ -160,7 +163,7 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
 
   # 3) Keep only findPeaks headers for QC stats, then remove full peak file
   grep '^#' "$out_file" > "$stats_file"
-  rm -f "$out_file"
+  gzip -f "$out_file"
 
   # 4) Filter annotatePeaks by blacklist (col1=PeakID, col2=Chr, col3=Start, col4=End)
   if [[ "$SKIP_BLACKLIST" -eq 1 ]] || [[ ! -f "$ann_file" ]]; then
@@ -168,8 +171,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
   fi
   kept_tmp=$(mktemp)
   ann_tmp=$(mktemp)
-  tail -n +2 "$ann_file" | awk -v OFS='\t' 'NF>=4 {print $2,$3,$4,$1}' | sort -k1,1 -k2,2n \
-    | bedtools intersect -a stdin -b "$BLACKLIST" -v | cut -f4 > "$kept_tmp"
+  tail -n +2 "$ann_file" | awk -v OFS='\t' 'NF>=4 {print $2,$3-1,$4,$1}' | sort -k1,1 -k2,2n \
+    | bedtools intersect -a stdin -b "$PEAK_BLACKLIST" -v -f "$PEAK_BLACKLIST_FRAC" | cut -f4 > "$kept_tmp"
   head -1 "$ann_file" > "$ann_tmp"
   tail -n +2 "$ann_file" | awk -v kept="$kept_tmp" 'BEGIN{while((getline < kept)>0) k[$1]=1} $1 in k{print}' >> "$ann_tmp"
   mv "$ann_tmp" "$ann_file"
