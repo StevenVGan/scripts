@@ -27,6 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/0_config.sh"
 
 log_start "5_multiqc"
+cleanup_tmp_on_exit
 
 for c in samtools plotFingerprint plotPCA plotCorrelation multiBamSummary multiqc; do
   check_cmd "$c"
@@ -52,6 +53,12 @@ QC_DIR="$ANALYSIS_BAMQC_DIR"
 # changes (a new sample used to leave a stale PCA labelled with the old samples).
 bam_names=(); for bam in "${sorted_bams[@]}"; do bam_names+=( "${bam##*/}" ); done
 BAMSET_SIG=$(params_sig "${bam_names[@]}" "region=${BAMQC_REGION:-}")
+labels=(); for bam in "${sorted_bams[@]}"; do labels+=( "$(basename "$bam" _sorted.bam)" ); done
+# Sample count: a sample lost upstream would otherwise just be missing from every table.
+raw_r1=( "${RAW_DIR}"/*_R1.fastq.gz )
+if (( ${#raw_r1[@]} > 0 && ${#raw_r1[@]} != ${#sorted_bams[@]} )); then
+  echo "[WARN] ${#raw_r1[@]} raw sample(s) in ${RAW_DIR} but ${#sorted_bams[@]} BAM(s) in ${ANALYSIS_BAM_DIR}."
+fi
 
 ###############################################################################
 # STEP 1: preseq
@@ -77,10 +84,12 @@ for bam in "${sorted_bams[@]}"; do
     if [[ ! -s "$md_file" || "$src_bam" -nt "$md_file" ]]; then
       echo "  - samtools markdup (stats only) -> $md_file"
       t="${TMPDIR}/dupqc_${sample}_$$"
-      samtools collate -@ 4 -O -u "$src_bam" "${t}_collate" \
-        | samtools fixmate -@ 4 -m -u - - \
-        | samtools sort -@ 4 -m 2G -u -T "${t}_sort" - \
-        | samtools markdup -@ 4 -s -f "$md_file" -T "${t}_md" -u - /dev/null
+      mt=$(( THREADS / 4 )); (( mt >= 1 )) || mt=1   # the four samtools stages share QC_THREADS
+      samtools collate -@ "$mt" -O -u "$src_bam" "${t}_collate" \
+        | samtools fixmate -@ "$mt" -m -u - - \
+        | samtools sort -@ "$mt" -m 2G -u -T "${t}_sort" - \
+        | samtools markdup -@ "$mt" -s -f "${md_file}.tmp" -T "${t}_md" -u - /dev/null
+      mv "${md_file}.tmp" "$md_file"
     fi
     awk -F': ' -v s="$sample" '$1=="PAIRED"{p=$2} $1=="DUPLICATE PAIR"{d=$2} END{ if (p>0) printf "%s\t%.2f\t%d\n", s, 100*d/p, p }' "$md_file" >> "$DUP_SUMMARY"
   fi
@@ -119,11 +128,12 @@ fp_extra=()   # no --ignoreDuplicates: without UMIs, PRO duplicates at pause sit
 
 FINGERPRINT_RAW="${QC_DIR}/fingerprint_rawcounts.txt"
 FINGERPRINT_PNG="${QC_DIR}/fingerprint.png"
-if [[ ! -f "$FINGERPRINT_RAW" ]] || ! params_current "${FINGERPRINT_RAW}.params" "$BAMSET_SIG" "${sorted_bams[@]}"; then
+FP_SIG=$(params_sig "$BAMSET_SIG" "fingerprint --labels")
+if [[ ! -f "$FINGERPRINT_RAW" ]] || ! params_current "${FINGERPRINT_RAW}.params" "$FP_SIG" "${sorted_bams[@]}"; then
   echo "[STEP2] plotFingerprint (SE=${SE:-0}${fp_extra[*]:+, }${fp_extra[*]:-})"
-  plotFingerprint -b "${sorted_bams[@]}" -o "$FINGERPRINT_PNG" \
+  plotFingerprint -b "${sorted_bams[@]}" --labels "${labels[@]}" -o "$FINGERPRINT_PNG" \
     --outRawCounts "$FINGERPRINT_RAW" ${fp_extra[@]+"${fp_extra[@]}"} -p "$THREADS"
-  params_write "${FINGERPRINT_RAW}.params" "$BAMSET_SIG" "${bam_names[@]}"
+  params_write "${FINGERPRINT_RAW}.params" "$FP_SIG" "${bam_names[@]}"
 fi
 
 PCA_PNG="${QC_DIR}/deeptools_PCA.png"
@@ -144,10 +154,6 @@ elif ! params_current "${NPZ}.params" "$BAMSET_SIG" "${sorted_bams[@]}" || [[ ! 
   params_write "${NPZ}.params" "$BAMSET_SIG" "${bam_names[@]}"
 fi
 
-labels=()
-for bam in "${sorted_bams[@]}"; do
-  labels+=( "$(basename "$bam" _sorted.bam)" )
-done
 PCA_PNG="${QC_DIR}/deeptools_PCA.png"
 PCA_DATA="${QC_DIR}/deeptools_PCA.tab"
 CORR_PNG="${QC_DIR}/deeptools_correlation_heatmap.png"
@@ -278,6 +284,8 @@ fi
 
 echo "=== STEP 4: Writing multiqc_config.yaml ==="
 
+# logs/ and run_all*.out copy Trim Galore's cutadapt output: MultiQC parsed them as extra cutadapt reports
+# (overwriting the real ones, and a log from an earlier trim could win), so neither is searched.
 # Each mode reports only its own tree: default runs ignore the *_fdedup outputs, and vice versa. MultiQC 1.33
 # applies fn_ignore_paths to directories (pathlib match), so the patterns name the directories themselves.
 # Fragment mode also drops the default align/bam/bamqc (its fingerprint/PCA/custom tables would collide); the
@@ -292,13 +300,15 @@ if [[ "$PRO_DEDUP" == "fragment" ]]; then
   - \"*/pausing\"
   - \"*/multiqc\"
   - \"*/scratch\"
-  - \"*/analysis\""
+  - \"*/analysis\"
+  - \"*/logs\""
 else
   FN_IGNORE_PATHS="fn_ignore_paths:
   - \"*_fdedup\"
   - \"*/fdedup\"
   - \"*/scratch\"
-  - \"*/analysis\""
+  - \"*/analysis\"
+  - \"*/logs\""
 fi
 # preseq curves are reported only when RUN_PRESEQ=1 (old position-level curves from before 2026-12-11 stay on disk
 # but out of the report).
@@ -411,7 +421,7 @@ if [[ -f "$DIV_SUMMARY" && -s "$DIV_SUMMARY" ]]; then
   CUSTOM_DATA_BLOCK+="
   divergent_pairs:
     section_name: \"Divergent vs convergent transcript pairs\"
-    description: \"groseq transcript pairs within DIVERGENT_WINDOW: divergent (− 5′ end upstream of + 5′ end) vs convergent (facing). Correctly stranded data give a ratio > 1 (about 2–3 in the 2026-12-11 tests); a ratio far below 1 points to inverted strands.\"
+    description: \"groseq transcript pairs within DIVERGENT_WINDOW: divergent (− 5′ end upstream of + 5′ end) vs convergent (facing). Ratio = (divergent + 1) / (convergent + 1). Correctly stranded data give a ratio > 1 (about 2–3 in the 2026-12-11 tests); a ratio far below 1 points to inverted strands.\"
     plot_type: \"table\"
     pconfig:
       id: \"divergent_pairs\"
@@ -449,19 +459,24 @@ if [[ -n "$CUSTOM_DATA_BLOCK" ]]; then
 fi
 
 cat > "${BASE}/multiqc_config.yaml" <<EOF
-# Merge sample names so data, data_R1, data_R1_val_1, data_R2, data_R2_val_2, data_sorted, etc. -> one sample
+# Sample names: <s>_sorted, <s>_bowtie2 ... -> <s>. Read-level modules (FastQC, Cutadapt) keep <s>_R1 / <s>_R2
+# apart (merging them made MultiQC overwrite one mate with the other) and General Stats groups them under <s>.
 sample_names_replace_regex: true
 sample_names_replace:
-  '_R[12](_val_[12])?\\.fq\\.gz$': ""
-  '_R[12](_val_[12])?$': ""
-  '_val_[12]$': ""
+  '_R1_val_1(\\.fq\\.gz)?$': "_R1"
+  '_R2_val_2(\\.fq\\.gz)?$': "_R2"
   '_sorted$': ""
   '_bowtie2$': ""
   '\\.bam$': ""
   '_vs_.*\$': ""
 
+table_sample_merge:
+  "R1": "_R1"
+  "R2": "_R2"
+
 fn_ignore_files:
   - "*.sh"
+  - "run_all*.out"
   - "*multiqc_config.yaml"
   - "*.bam"
   - "*.bai"

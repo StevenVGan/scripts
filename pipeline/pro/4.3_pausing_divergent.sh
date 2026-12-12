@@ -27,7 +27,8 @@ shopt -s nullglob
 #   (m <= p, p − m <= DIVERGENT_WINDOW). Convergent pairs (− transcript 5′ end downstream, facing the +
 #   transcript) are counted with the same window as a strand sanity check: correctly stranded data give a
 #   divergent/convergent ratio > 1 (2026-12-11 tests: 2.05 HEK E3420, 2.73 2015 SE); inverted tags (old default) gave 3 divergent vs 65
-#   convergent on the same HEK reads (ratio 0.05).
+#   convergent on the same HEK reads (ratio 0.05). The ratio is (divergent + 1) / (convergent + 1), so a sample
+#   with no convergent pair still gets a number (it was NA; 10 vs 0 at 1M pairs in the 2026-12-11 smoke test).
 #
 # Outputs (in ${PAUSING_DIR}/)
 #   pi_features.tsv (+ .params)                gene set and windows
@@ -42,6 +43,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/0_config.sh"
 
 log_start "4.3_pausing_divergent"
+cleanup_tmp_on_exit
 
 check_cmd bedtools
 check_cmd python3
@@ -258,9 +260,9 @@ for ann in "${HOMER_PEAK_DIR}"/*.annotatePeaks.txt; do
   fi
   rm -f "${t}".*
   n_div=$(( $(wc -l < "$out") - 1 ))
-  ratio=$(awk -v a="$n_div" -v b="$n_conv" 'BEGIN{ if (b > 0) printf "%.2f", a/b; else print "NA" }')
+  ratio=$(awk -v a="$n_div" -v b="$n_conv" 'BEGIN{ printf "%.2f", (a + 1) / (b + 1) }')
   echo -e "${name}\t${n_div}\t${n_conv}\t${ratio}" >> "$DIV_SUMMARY"
-  echo "    ${name}: divergent ${n_div}, convergent ${n_conv} (ratio ${ratio}; > 1 expected, << 1 means inverted strands)"
+  echo "    ${name}: divergent ${n_div}, convergent ${n_conv} (ratio (d+1)/(c+1) ${ratio}; > 1 expected, << 1 means inverted strands)"
 done
 (( n_ann > 0 )) || { echo "[INFO] No groseq annotatePeaks output in ${HOMER_PEAK_DIR}; divergent detection skipped."; rm -f "$DIV_SUMMARY"; }
 

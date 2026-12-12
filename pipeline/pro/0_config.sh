@@ -68,6 +68,19 @@ LOG_DIR="${BASE}/logs"
 # stays off /tmp regardless. Lives under the standard, git-ignored scratch/. Override with PIPELINE_TMPDIR=/path.
 TMPDIR="${PIPELINE_TMPDIR:-${BASE}/scratch/tmp}"; export TMPDIR
 
+# cleanup_tmp_on_exit: step scripts name their temp files <tag>_<PID>... (or ....<PID>....) under TMPDIR. Called after
+# log_start, it removes this shell's leftovers when the step exits, on success or on an error. No INT/TERM trap on
+# purpose (bash would then wait for the running tool before reacting to `kill`), so a killed step can leave files:
+# the step reports them at its next start; delete scratch/tmp/* when nothing is running.
+cleanup_tmp_on_exit() {
+  mkdir -p "$TMPDIR"
+  local left=( "${TMPDIR}"/* )
+  if [[ -e "${left[0]:-}" ]]; then
+    echo "[INFO] ${TMPDIR} holds ${#left[@]} file(s) left by an earlier (killed?) run; safe to delete when nothing is running."
+  fi
+  trap 'rm -rf "${TMPDIR}"/*_"$$".* "${TMPDIR}"/*_"$$"_* "${TMPDIR}"/*."$$".* 2>/dev/null || true' EXIT
+}
+
 # ---- Library chemistry: kit preset + read-1 orientation -------------------
 # LIBRARY_KIT sets the adapter defaults (and SE / poly-A defaults for the 2015 chemistry):
 #   e3420          NEB E3420 Low-bias Small RNA (2025-): R1 auto-detected (TruSeq AGATCGGAAGAGC...),
@@ -235,6 +248,8 @@ PEAKCALL_GROUPS_FILE="${PEAKCALL_GROUPS_FILE:-${BASE}/peakcall_groups.tsv}"
 # blacklist shifted the RPGC factor 10–20 % and drew the chr21 rDNA).
 BLACKLIST="${BLACKLIST:-${HOME}/work/ref/blacklist/${GENOME}/${GENOME}-blacklist.v2.bed}"
 # Tracks, 3′-end tracks and their denominators: ENCODE blacklist + chrM + unplaced/random contigs.
+# That BED's own header says "peak filtering only; NOT the bamCoverage blacklist": that is the CnR policy.
+# PRO/csRNA use it for tracks on purpose. Without the file this falls back to ENCODE-only, and step 2 warns.
 TRACK_BLACKLIST="${TRACK_BLACKLIST:-$( [[ -f "${BLACKLIST%.bed}.plus_chrM_unplaced.bed" ]] && echo "${BLACKLIST%.bed}.plus_chrM_unplaced.bed" || echo "$BLACKLIST")}"
 # HOMER transcripts are dropped only when >= PEAK_BLACKLIST_FRAC of their length is blacklisted.
 PEAK_BLACKLIST="${PEAK_BLACKLIST:-$TRACK_BLACKLIST}"

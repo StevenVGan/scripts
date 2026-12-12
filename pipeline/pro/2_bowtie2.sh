@@ -43,6 +43,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/0_config.sh"
 
 log_start "2_bowtie2"
+cleanup_tmp_on_exit
 
 check_cmd bowtie2
 check_cmd samtools
@@ -63,6 +64,10 @@ echo "[INFO] STRAND_BIGWIG:    ${STRAND_BIGWIG:-0}  COMBINED_BIGWIG: ${COMBINED_
 echo "[INFO] MIN_MAPQ:         $MIN_MAPQ   TRACK_BLACKLIST: $TRACK_BLACKLIST"
 
 require_blacklist "$TRACK_BLACKLIST"
+if [[ "$TRACK_BLACKLIST" != "none" && "$TRACK_BLACKLIST" == "$BLACKLIST" ]]; then
+  echo "[WARN] TRACK_BLACKLIST is the ENCODE-only list (${BLACKLIST%.bed}.plus_chrM_unplaced.bed not found):"
+  echo "[WARN]   chrM, rDNA and unplaced-contig reads stay in the tracks and in the RPGC/CPM denominators."
+fi
 
 # deepTools strand labels for _fwd (RNA on +) / _rev (RNA on −); see header.
 if [[ "$READ1_STRAND" == "sense" ]]; then
@@ -164,13 +169,14 @@ dedup_fragment() {
   fi
   echo "[DEDUP] ${sample}: samtools collate | fixmate -m | sort | markdup -r → $dst"
   local t="${TMPDIR}/dedup_${sample}_$$"
+  local mt=$(( BAMCOV_CPU / 4 )); (( mt >= 1 )) || mt=1   # the four samtools stages share BAMCOV_CPU
   rm -f "$dst" "${dst}.bai"
-  samtools collate -@ 4 -O -u "$src" "${t}_collate" \
-    | samtools fixmate -@ 4 -m -u - - \
-    | samtools sort -@ 4 -m 2G -u -T "${t}_sort" - \
-    | samtools markdup -@ 4 -r -s -f "$stats" -T "${t}_md" - "${dst}.tmp.bam"
-  mv "${dst}.tmp.bam" "$dst"
-  samtools index "$dst"
+  samtools collate -@ "$mt" -O -u "$src" "${t}_collate" \
+    | samtools fixmate -@ "$mt" -m -u - - \
+    | samtools sort -@ "$mt" -m 2G -u -T "${t}_sort" - \
+    | samtools markdup -@ "$mt" -r -s -f "$stats" -T "${t}_md" - "${dst}.tmp.bam"
+  samtools index "${dst}.tmp.bam" "${dst}.tmp.bam.bai"
+  mv "${dst}.tmp.bam.bai" "${dst}.bai"; mv "${dst}.tmp.bam" "$dst"
   params_write "$sc" "$sig" "samtools markdup -r (template mode)" "$SAMTOOLS_VERSION" "source: $src"
   grep -E "^(READ|PAIRED|DUPLICATE PAIR|DUPLICATE TOTAL):" "$stats" | sed "s/^/[DEDUP] ${sample}: /"
 }
@@ -218,7 +224,7 @@ unstranded_scale_factor() {
     rm -f "$out"
     return 1
   fi
-  grep -v -E "^(processing|Processing)" "$vlog" | tail -n 40 >&2 || true   # deepTools' own counts/warnings into the step log
+  grep -v -E "[Pp]rocessing" "$vlog" | tail -n 40 >&2 || true   # deepTools' own counts/warnings into the step log
   rm -f "$vlog"
   (( probe )) && rm -f "$out"
   echo "$sf" > "$sf_file"
@@ -243,7 +249,12 @@ run_bamcoverage_tracks() {
   local bw_rev="${TRACK_DIR}/${sample_name}_rev.bw"
   local sf_file="${TRACK_DIR}/${sample_name}.scale_factor"
   local sc="${TRACK_DIR}/${sample_name}.tracks.params"
-  local sig; sig=$(params_sig "${sorted_bam##*/}" $(sig_args "${common[@]:2}") "STRAND_BIGWIG=${STRAND_BIGWIG}" "COMBINED_BIGWIG=${COMBINED_BIGWIG}" "READ1_STRAND=${READ1_STRAND}" "$BAMCOV_VERSION")
+  # Signature: everything after "-b BAM -p N" (the thread count does not change the output).
+  local sig_tail=( "STRAND_BIGWIG=${STRAND_BIGWIG}" "COMBINED_BIGWIG=${COMBINED_BIGWIG}" "READ1_STRAND=${READ1_STRAND}" "$BAMCOV_VERSION" )
+  local sig; sig=$(params_sig "${sorted_bam##*/}" $(sig_args "${common[@]:4}") "${sig_tail[@]}")
+  # Sidecars written before 2026-12-12 included "-p N"; one that matches with the current N is upgraded in place.
+  local sig_v1; sig_v1=$(params_sig "${sorted_bam##*/}" $(sig_args "${common[@]:2}") "${sig_tail[@]}")
+  if params_current "$sc" "$sig_v1" "$sorted_bam"; then sed -i "1s/.*/${sig}/" "$sc"; fi
   if ! params_current "$sc" "$sig" "$sorted_bam"; then
     if [[ -e "$bw_file" || -e "$bw_fwd" || -e "$bw_rev" || -e "$sf_file" ]]; then
       echo "[REBUILD] ${sample_name}: RPGC tracks predate the current BAM or settings (or have no ${sc##*/}); rebuilding all of them."
@@ -399,8 +410,9 @@ if [[ -n "${BT2_EXTRA:-}" ]]; then read -r -a _tmp <<< "$BT2_EXTRA"; bt2_opts+=(
 post_align_qc() {
   local sample_name="$1" sorted_bam="$2"
   local ix="${BAMQC_DIR}/${sample_name}.idxstats.txt" st="${BAMQC_DIR}/${sample_name}.stats"
-  [[ -s "$ix" && ! "$sorted_bam" -nt "$ix" ]] || samtools idxstats "$sorted_bam" > "$ix"
-  [[ -s "$st" && ! "$sorted_bam" -nt "$st" ]] || samtools stats "$sorted_bam" > "$st"
+  # written to .tmp and moved: a run killed mid-way must not leave a truncated file that looks current
+  if [[ ! -s "$ix" || "$sorted_bam" -nt "$ix" ]]; then samtools idxstats "$sorted_bam" > "${ix}.tmp"; mv "${ix}.tmp" "$ix"; fi
+  if [[ ! -s "$st" || "$sorted_bam" -nt "$st" ]]; then samtools stats "$sorted_bam" > "${st}.tmp"; mv "${st}.tmp" "$st"; fi
   strand_gate "$sample_name" "$sorted_bam"
 }
 
@@ -410,6 +422,13 @@ else
   fq_inputs=( "${TRIM_DIR}"/*_R1_val_1.fq.gz )
 fi
 existing_bams=( "${BAM_DIR}"/*_sorted.bam )
+# A BAM reaches its final name only complete (.tmp.bam + mv), so a BAM without a BAI just needs indexing.
+for b in ${existing_bams[@]+"${existing_bams[@]}"}; do
+  if [[ ! -f "${b}.bai" ]] && samtools quickcheck "$b"; then
+    echo "[STEP2] ${b##*/}: present without index; indexing."
+    samtools index "$b"
+  fi
+done
 
 if (( ${#fq_inputs[@]} == 0 )); then
   if (( ${#existing_bams[@]} == 0 )); then
@@ -444,8 +463,10 @@ else
       echo "[STEP2] Aligning: $sample_name (${bt2_opts[*]})"
       bowtie2 -x "$GENOME_INDEX" "${reads[@]}" "${bt2_opts[@]}" -p "$BT2_CPU" 2> "$bt2_log" \
         | samtools sort -@ "$BT2_CPU" -T "${TMPDIR}/sort_${sample_name}_$$" -o "${sorted_bam}.tmp.bam" -
+      # index the .tmp first, then BAI and BAM into place (BAI first: a kill in between leaves no BAM, so it re-aligns)
+      samtools index "${sorted_bam}.tmp.bam" "${sorted_bam}.tmp.bam.bai"
+      mv "${sorted_bam}.tmp.bam.bai" "${sorted_bam}.bai"
       mv "${sorted_bam}.tmp.bam" "$sorted_bam"
-      samtools index "$sorted_bam"
     fi
     post_align_qc "$sample_name" "$sorted_bam"
   done
@@ -453,6 +474,12 @@ else
   if [[ "$DELETE_TRIMMED_AFTER_ALIGN" -eq 1 ]]; then
     if [[ "${SE:-0}" -eq 1 ]]; then rm -f "${TRIM_DIR}"/*_trimmed.fq.gz; else rm -f "${TRIM_DIR}"/*_val_*.fq.gz; fi
   fi
+fi
+
+# Every raw sample should have a BAM by now; a missing one would silently drop out of PI, PCA and MultiQC.
+raw_r1=( "${RAW_DIR}"/*_R1.fastq.gz ); bams_now=( "${BAM_DIR}"/*_sorted.bam )
+if (( ${#raw_r1[@]} > 0 && ${#bams_now[@]} != ${#raw_r1[@]} )); then
+  echo "[WARN] ${#raw_r1[@]} raw sample(s) in ${RAW_DIR} but ${#bams_now[@]} BAM(s) in ${BAM_DIR}; check the trim/alignment logs."
 fi
 
 ###############################################################################

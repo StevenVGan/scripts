@@ -41,6 +41,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/0_config.sh"
 
 log_start "4.2_peak_homer"
+cleanup_tmp_on_exit
 
 check_cmd findPeaks
 check_cmd annotatePeaks.pl
@@ -169,8 +170,8 @@ while IFS=$'\t' read -r ip_spec ctrl_spec name type _rest; do
   if [[ "$SKIP_BLACKLIST" -eq 1 ]] || [[ ! -f "$ann_file" ]]; then
     continue
   fi
-  kept_tmp=$(mktemp)
-  ann_tmp=$(mktemp)
+  kept_tmp="${TMPDIR}/kept_${name}_$$"
+  ann_tmp="${ann_file}.tmp"   # created by redirection next to the target: umask mode (mktemp gave 0600), atomic mv
   tail -n +2 "$ann_file" | awk -v OFS='\t' 'NF>=4 {print $2,$3-1,$4,$1}' | sort -k1,1 -k2,2n \
     | bedtools intersect -a stdin -b "$PEAK_BLACKLIST" -v -f "$PEAK_BLACKLIST_FRAC" | cut -f4 > "$kept_tmp"
   head -1 "$ann_file" > "$ann_tmp"

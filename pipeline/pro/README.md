@@ -40,7 +40,7 @@ data/ → 1_trim_qc → 1.1_polya_trim (optional) → 2_bowtie2 → 3_homer_tags
 - A fraction ≥ 0.9 means sense; ≤ 0.1 means antisense.
 - The run stops if the measured orientation contradicts `READ1_STRAND`. `STRAND_GATE=0` bypasses this.
 - Results go to `align/bam/bamqc/<s>.strand_check.tsv` and a MultiQC table.
-- **Second check (step 4.3):** the ratio of divergent to convergent groseq transcript pairs should be > 1 (2.05 HEK, 2.73 2015 SE in the 2026-12-11 tests). The old inverted HEK tags gave 3 divergent vs 65 convergent (ratio 0.05).
+- **Second check (step 4.3):** the ratio (divergent + 1) / (convergent + 1) of groseq transcript pairs should be > 1 (2.05 HEK, 2.73 2015 SE in the 2026-12-11 tests). The old inverted HEK tags gave 3 divergent vs 65 convergent (ratio 0.06). The +1 keeps a number when a shallow library has no convergent pair.
 
 `PROSEQ_FLIP_STRAND` is retired; setting it is an error. It drove the bigWigs and the HOMER/multicov outputs in opposite senses. At its default (1), the tags, transcripts, divergent pairs and the SE pausing index were inverted, while the bigWigs were right only through a double flip. At 0, the bigWigs were inverted. Setting `BT2_EXTRA=--fr/--rf` only changes mate orientation, never strand.
 
@@ -139,6 +139,12 @@ res <- results(dds, contrast = list("conditionTNF.regionprom", "conditionVeh.reg
 - **Caches check their inputs.** Each cached output carries a parameter sidecar: `<s>.tracks.params` and `<s>.3p.params` (tracks), `tags/<s>/.params` (tags), `pi_features.params` (gene set). An output is rebuilt when its BAM is newer or a setting changed, and the run logs `[REBUILD]`.
 - **Outputs without a sidecar are rebuilt automatically.** That covers everything made before 2026-12-11. 4.2 and 4.3 always recompute.
 - **Step 2 can work from BAMs alone.** Trimmed FASTQs are deleted after alignment; with none present, step 2 skips alignment, runs the strand gate on the existing BAMs and builds the tracks. To force a fresh alignment, delete the sample's BAM.
+- **Restarting after a failure or a kill: run `./run_all.sh` again.**
+  - Step 1 skips samples that are already aligned (complete BAM) or whose trimmed FASTQs are complete (`cleandata/.<s>_trim.params`); `FORCE_TRIM=1` re-trims everything. FastQC runs only for files without a current report.
+  - BAMs, BAIs, samtools stats/idxstats, 3′-end bigWigs and dup-QC stats reach their final names only when complete, so a kill never leaves a truncated file that looks current. A BAM without a BAI is just indexed.
+  - Thread counts (`BT2_CPU`, `BAMCOV_CPU`, `QC_THREADS`) can change between runs; they are not part of any cache signature.
+  - Each step deletes its own temp files when it exits. A killed step can leave some in `scratch/tmp`; the next step says so, and they can be deleted when nothing is running.
+  - Step 2 warns when a raw sample has no BAM; step 5 warns when the BAM count differs from the raw sample count.
 - **Old projects (151113, 230222, 241021).** Copy these scripts into the project's `script/` and set `LIBRARY_KIT` (and `TRIM_2COLOUR=0` for 151113). Then run `RUN_TRIM=0 RUN_POLYA_TRIM=0 ./run_all.sh`. The BAMs are kept; tracks, tags, transcripts, pausing and QC are rebuilt.
   - The old local-mode BAMs stay usable.
   - Re-align (delete the BAMs, keep or restore `data/`) only if you want end-to-end alignment.
